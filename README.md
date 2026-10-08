@@ -1,93 +1,128 @@
-# Decomposer
+# section-decompose
 
+MCP-сервер, который раскладывает страницу сайта на уникальные визуальные секции, чтобы разработчик потом оценил каждую сам.
 
+Сервер **не содержит нейросети**. Он делает две вещи:
 
-## Getting started
+1. Снимает полноразмерный скриншот страницы через Playwright и отдаёт его модели в чате нарезанным на плитки.
+2. Хранит общий кэш: если страницу уже разбирал кто-то раньше, отдаёт готовый результат без повторной съёмки.
 
-To make it easy for you to get started with GitLab, here's a list of recommended next steps.
+Сам анализ («вот hero, вот сетка карточек, вот футер») делает модель, подключённая в чате клиента (Cursor, Claude Desktop и т.д.). Сервер не оценивает стоимость, часы или сложность.
 
-Already a pro? Just edit this README.md and make it your own. Want to make it easy? [Use the template at the bottom](#editing-this-readme)!
+## Какую модель выбрать в чате
 
-## Add your files
+Качество разбиения зависит от модели, которая смотрит на плитки. Используйте актуальную модель с поддержкой изображений: последнее поколение Claude, GPT или Gemini. Текстовые и старые модели пропускают границы секций. Сервер напоминает об этом в инструкциях для модели.
 
-* [Create](https://docs.gitlab.com/user/project/repository/web_editor/#create-a-file) or [upload](https://docs.gitlab.com/user/project/repository/web_editor/#upload-a-file) files
-* [Add files using the command line](https://docs.gitlab.com/topics/git/add_files/#add-files-to-a-git-repository) or push an existing Git repository with the following command:
+## Требования
+
+- Node.js 18+
+- Chromium для Playwright (ставится одной командой ниже)
+
+## Установка
+
+```bash
+git clone <repo-url> section-decompose
+cd section-decompose
+npm install
+npm run playwright:install
+```
+
+## Подключение к Cursor
+
+`~/.cursor/mcp.json`:
+
+```json
+{
+  "mcpServers": {
+    "section-decompose": {
+      "command": "/абсолютный/путь/section-decompose/node_modules/.bin/tsx",
+      "args": ["/абсолютный/путь/section-decompose/src/mcp.ts"],
+      "env": {
+        "DO_STORAGE_KEY": "<access key из Infisical>",
+        "DO_STORAGE_SECRET": "<secret из Infisical>"
+      }
+    }
+  }
+}
+```
+
+Общий кэш команды — S3-совместимый бакет (DigitalOcean Spaces). Ключи берутся из хранилища секретов и попадают только в `env` процесса, не в репозиторий и не в чат. Сервер понимает имена из Infisical, `DO_STORAGE_KEY` и `DO_STORAGE_SECRET`. Те же значения можно передать как `SECTION_S3_ACCESS_KEY` и `SECTION_S3_SECRET_KEY`.
+
+По умолчанию это бакет `decomposer-mcp` в регионе `fra1`, endpoint `https://fra1.digitaloceanspaces.com`. Объекты приватные, раскладка ключей совпадает с папками локального кэша. Если ключей нет, сервер пишет в `.cache/` внутри проекта (или в `SECTION_CACHE_DIR`). Уже лежащий на диске кэш в бакет сам не переносится.
+
+После смены `env` сервер нужно перезапустить в настройках MCP.
+
+## Как пользоваться
+
+В чате: «разложи главную https://ramotion.com/ на секции».
+
+Модель вызовет `capture_page`, получит плитки страницы, разберёт их на секции и сохранит результат через `save_sections`. При следующем запросе той же страницы (любым пользователем с тем же кэшем) `capture_page` сразу вернёт сохранённый разбор и сообщит, что он из кэша.
+
+### Весь сайт: каталог уникальных секций
+
+В чате: «разложи сайт https://advectus.net/ на уникальные секции».
+
+1. **Шаблоны.** Модель вызывает `discover_templates` и показывает список: форма адреса, сколько страниц, пример. `/work/firefox` и `/work/turo` — один шаблон `/work/:slug`. Верхний уровень не склеивается: `/about` и `/contact` остаются разными. Пагинация (`/blog/page/2`) и языковой префикс при нескольких языках входят в тот же шаблон.
+2. **Выбор.** Модель спрашивает: разобрать по одной странице каждого шаблона или только присланную ссылку. Съёмка начинается после ответа.
+3. **Страницы.** Для выбранных адресов модель вызывает `capture_page` и `save_sections`. Для каждой секции она пишет `layout` — описание только разметки, без текста и содержимого картинок.
+4. **Каталог.** Если разобрано несколько страниц, модель сама вызывает `build_catalog`: сервер отдаёт порцию ещё не учтённых секций (до 20, с миниатюрами) и уже известные типы с эталонными картинками. Модель группирует секции по разметке и сохраняет результат через `save_catalog`, затем повторяет, пока несгруппированных секций не останется.
+5. **Итог.** `get_catalog` возвращает список уникальных типов секций: название, разметку, варианты, сколько раз и на каких страницах встречается каждый тип.
+
+Правило группировки: один тип — это то, что можно сверстать одним компонентом с параметрами. Другой текст, фото, цвета, зеркальная раскладка, другое число карточек, тёмная или светлая тема, необязательная кнопка — это варианты одного типа. Другая структура (другая сетка, другой набор элементов, карусель вместо статичной сетки) — это другой тип. Шапка и футер сайта — по одному типу.
+
+Каталог дополняется: после разбора новой страницы `build_catalog` покажет только её секции. Если страницу переразобрали (`force=true` и новый `save_sections`), её старые вхождения выпадают из каталога, а новые секции снова попадают в очередь.
+
+## Инструменты
+
+| Инструмент | Что делает |
+| --- | --- |
+| `capture_page(url, force?)` | Кэш-хит: вернёт сохранённые секции. Иначе: скриншот страницы плитками по ~1000px (до 12 плиток) плюс инструкция для модели. `force=true` снимает заново. |
+| `save_sections(url, sections[], model?)` | Сохраняет разбор модели: `caption`, `topPercent`, `bottomPercent`, `summary`, `layout`. Вырезает картинку каждой секции из полного скриншота и выдаёт секциям стабильные id. |
+| `get_analysis(url)` | Возвращает сохранённый разбор. |
+| `get_section_image(url, index)` | Отдаёт картинку одной секции. |
+| `list_analyses()` | Список страниц в кэше. |
+| `discover_pages(url)` | Находит страницы сайта по sitemap и ссылкам с главной. |
+| `discover_templates(url)` | Группирует страницы в шаблоны по форме адреса, без скриншотов. Для всего сайта вызывается первым. |
+| `build_catalog(site)` | Следующая порция несгруппированных секций сайта с миниатюрами плюс существующие типы с эталонами. |
+| `save_catalog(site, types[], model?)` | Сохраняет группировку: `key` существующего типа дополняет его, без `key` создаётся новый тип. Секция, привязанная к другому типу, переносится. |
+| `get_catalog(site, withImages?)` | Каталог уникальных секций сайта: тип, разметка, варианты, число вхождений и страницы. |
+
+## Что лежит в кэше
+
+Все страницы одного сайта лежат под ключом с именем хоста, внутри — ключ страницы: её путь читаемым slug плюс короткий хэш URL (чтобы не слипались страницы, отличающиеся только регистром или спецсимволами). В бакете это те же пути объектов. Например:
 
 ```
-cd existing_repo
-git remote add origin https://gitlab.com/ramotion/tools/decomposer.git
-git branch -M main
-git push -uf origin main
+.cache/
+  www.fortunahealth.com/
+    home-a1b2c3d4/
+    health-plans-5e6f7a8b/
+    case-studies_alomere-3f182e7d/
 ```
 
-## Integrate with your tools
+Внутри папки страницы:
 
-* [Set up project integrations](https://gitlab.com/ramotion/tools/decomposer/-/settings/integrations)
+- `page.png` — полный скриншот, ширина 1440px, высота до 16000px
+- `tiles/tile-N.jpg` — плитки, которые уходят модели
+- `capture.json` — метаданные снимка
+- `analysis.json` — разбор на секции, кто (какая модель) и когда его сделал
+- `sections/section-N.png` — вырезанные секции
 
-## Collaborate with your team
+В папке сайта:
 
-* [Invite team members and collaborators](https://docs.gitlab.com/user/project/members/)
-* [Create a new merge request](https://docs.gitlab.com/user/project/merge_requests/creating_merge_requests/)
-* [Automatically close issues from merge requests](https://docs.gitlab.com/user/project/issues/managing_issues/#closing-issues-automatically)
-* [Enable merge request approvals](https://docs.gitlab.com/user/project/merge_requests/approvals/)
-* [Set auto-merge](https://docs.gitlab.com/user/project/merge_requests/auto_merge/)
+- `catalog.json` — каталог уникальных секций сайта
+- `catalog/<key>.png` — эталонная картинка каждого типа
 
-## Test and Deploy
+## Особенности съёмки
 
-Use the built-in continuous integration in GitLab.
+- Страница сначала прокручивается до конца, чтобы сработали lazy-load, затем снимается экран за экраном (1440×900) при реальной прокрутке и склеивается. Полностраничный скриншот Chromium делается при `scrollY = 0`, и всё, что анимируется от позиции скролла (reveal, scrub), на нём остаётся скрытым.
+- Анимации и transition отключаются, sticky-шапки превращаются в обычные блоки, оверлеи меню и cookie-баннеры скрываются.
+- Headless Chromium не проигрывает H.264: `<video>` с `poster` заменяются на картинку постера, чтобы карточки не оставались пустыми.
+- Трекеры и рекламные скрипты блокируются.
+- Съёмка одной страницы занимает 20–60 секунд.
 
-* [Get started with GitLab CI/CD](https://docs.gitlab.com/ci/quick_start/)
-* [Analyze your code for known vulnerabilities with Static Application Security Testing (SAST)](https://docs.gitlab.com/user/application_security/sast/)
-* [Deploy to Kubernetes, Amazon EC2, or Amazon ECS using Auto Deploy](https://docs.gitlab.com/topics/autodevops/requirements/)
-* [Use pull-based deployments for improved Kubernetes management](https://docs.gitlab.com/user/clusters/agent/)
-* [Set up protected environments](https://docs.gitlab.com/ci/environments/protected_environments/)
+## Разработка
 
-***
-
-# Editing this README
-
-When you're ready to make this README your own, just edit this file and use the handy template below (or feel free to structure it however you want - this is just a starting point!). Thanks to [makeareadme.com](https://www.makeareadme.com/) for this template.
-
-## Suggestions for a good README
-
-Every project is different, so consider which of these sections apply to yours. The sections used in the template are suggestions for most open source projects. Also keep in mind that while a README can be too long and detailed, too long is better than too short. If you think your README is too long, consider utilizing another form of documentation rather than cutting out information.
-
-## Name
-Choose a self-explaining name for your project.
-
-## Description
-Let people know what your project can do specifically. Provide context and add a link to any reference visitors might be unfamiliar with. A list of Features or a Background subsection can also be added here. If there are alternatives to your project, this is a good place to list differentiating factors.
-
-## Badges
-On some READMEs, you may see small images that convey metadata, such as whether or not all the tests are passing for the project. You can use Shields to add some to your README. Many services also have instructions for adding a badge.
-
-## Visuals
-Depending on what you are making, it can be a good idea to include screenshots or even a video (you'll frequently see GIFs rather than actual videos). Tools like ttygif can help, but check out Asciinema for a more sophisticated method.
-
-## Installation
-Within a particular ecosystem, there may be a common way of installing things, such as using Yarn, NuGet, or Homebrew. However, consider the possibility that whoever is reading your README is a novice and would like more guidance. Listing specific steps helps remove ambiguity and gets people to using your project as quickly as possible. If it only runs in a specific context like a particular programming language version or operating system or has dependencies that have to be installed manually, also add a Requirements subsection.
-
-## Usage
-Use examples liberally, and show the expected output if you can. It's helpful to have inline the smallest example of usage that you can demonstrate, while providing links to more sophisticated examples if they are too long to reasonably include in the README.
-
-## Support
-Tell people where they can go to for help. It can be any combination of an issue tracker, a chat room, an email address, etc.
-
-## Roadmap
-If you have ideas for releases in the future, it is a good idea to list them in the README.
-
-## Contributing
-State if you are open to contributions and what your requirements are for accepting them.
-
-For people who want to make changes to your project, it's helpful to have some documentation on how to get started. Perhaps there is a script that they should run or some environment variables that they need to set. Make these steps explicit. These instructions could also be useful to your future self.
-
-You can also document commands to lint the code or run tests. These steps help to ensure high code quality and reduce the likelihood that the changes inadvertently break something. Having instructions for running tests is especially helpful if it requires external setup, such as starting a Selenium server for testing in a browser.
-
-## Authors and acknowledgment
-Show your appreciation to those who have contributed to the project.
-
-## License
-For open source projects, say how it is licensed.
-
-## Project status
-If you have run out of energy or time for your project, put a note at the top of the README saying that development has slowed down or stopped completely. Someone may choose to fork your project or volunteer to step in as a maintainer or owner, allowing your project to keep going. You can also make an explicit request for maintainers.
+```bash
+npm run typecheck
+npm start   # stdio-сервер; логи идут в stderr
+```
