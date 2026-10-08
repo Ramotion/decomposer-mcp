@@ -1,33 +1,33 @@
 # section-decompose
 
-MCP-сервер, который раскладывает страницу сайта на уникальные визуальные секции, чтобы разработчик потом оценил каждую сам.
+An MCP server that splits a web page into unique visual sections so a developer can estimate each one later.
 
-Сервер **не содержит нейросети**. Он делает две вещи:
+The server **does not include a neural network**. It does two things:
 
-1. Снимает полноразмерный скриншот страницы через Playwright и отдаёт его модели в чате нарезанным на плитки.
-2. Хранит общий кэш: если страницу уже разбирал кто-то раньше, отдаёт готовый результат без повторной съёмки.
+1. Takes a full-page screenshot with Playwright and returns it to the chat model as tiles.
+2. Keeps a shared cache: if someone already analysed the page, it returns that result without capturing again.
 
-Сам анализ («вот hero, вот сетка карточек, вот футер») делает модель, подключённая в чате клиента (Cursor, Claude Desktop и т.д.). Сервер не оценивает стоимость, часы или сложность.
+The analysis itself (“this is a hero, this is a card grid, this is a footer”) is done by the model connected in the chat client (Cursor, Claude Desktop, and so on). The server does not estimate cost, hours, or complexity.
 
-## Какую модель выбрать в чате
+## Which model to use in chat
 
-Качество разбиения зависит от модели, которая смотрит на плитки. Используйте актуальную модель с поддержкой изображений: последнее поколение Claude, GPT или Gemini. Текстовые и старые модели пропускают границы секций. Сервер напоминает об этом в инструкциях для модели.
+The quality of the split depends on the model that looks at the tiles. Use a current model with image support: the latest Claude, GPT, or Gemini generation. Text-only and older models miss section boundaries. The server reminds the model of this in its instructions.
 
-## Требования
+## Requirements
 
 - Node.js 18+
-- Chromium для Playwright (ставится одной командой ниже)
+- Chromium for Playwright (installed with the command below)
 
-## Установка
+## Install
 
 ```bash
-git clone <repo-url> section-decompose
+git clone https://gitlab.com/ramotion/tools/decomposer.git section-decompose
 cd section-decompose
 npm install
 npm run playwright:install
 ```
 
-## Подключение к Cursor
+## Connect to Cursor
 
 `~/.cursor/mcp.json`:
 
@@ -35,61 +35,61 @@ npm run playwright:install
 {
   "mcpServers": {
     "section-decompose": {
-      "command": "/абсолютный/путь/section-decompose/node_modules/.bin/tsx",
-      "args": ["/абсолютный/путь/section-decompose/src/mcp.ts"],
+      "command": "/absolute/path/section-decompose/node_modules/.bin/tsx",
+      "args": ["/absolute/path/section-decompose/src/mcp.ts"],
       "env": {
-        "DO_STORAGE_KEY": "<access key из Infisical>",
-        "DO_STORAGE_SECRET": "<secret из Infisical>"
+        "DO_STORAGE_KEY": "<access key from Infisical>",
+        "DO_STORAGE_SECRET": "<secret from Infisical>"
       }
     }
   }
 }
 ```
 
-Общий кэш команды — S3-совместимый бакет (DigitalOcean Spaces). Ключи берутся из хранилища секретов и попадают только в `env` процесса, не в репозиторий и не в чат. Сервер понимает имена из Infisical, `DO_STORAGE_KEY` и `DO_STORAGE_SECRET`. Те же значения можно передать как `SECTION_S3_ACCESS_KEY` и `SECTION_S3_SECRET_KEY`.
+The shared team cache is an S3-compatible bucket (DigitalOcean Spaces). Keys come from the secret store and belong only in the process `env`, never in the repository and never in chat. The server accepts the Infisical names `DO_STORAGE_KEY` and `DO_STORAGE_SECRET`. The same values can be passed as `SECTION_S3_ACCESS_KEY` and `SECTION_S3_SECRET_KEY`.
 
-По умолчанию это бакет `decomposer-mcp` в регионе `fra1`, endpoint `https://fra1.digitaloceanspaces.com`. Объекты приватные, раскладка ключей совпадает с папками локального кэша. Если ключей нет, сервер пишет в `.cache/` внутри проекта (или в `SECTION_CACHE_DIR`). Уже лежащий на диске кэш в бакет сам не переносится.
+By default the bucket is `decomposer-mcp` in region `fra1`, endpoint `https://fra1.digitaloceanspaces.com`. Objects are private, and object keys follow the same layout as the local cache folders. Without keys, the server writes to `.cache/` inside the project (or to `SECTION_CACHE_DIR`). An existing on-disk cache is not uploaded to the bucket on its own.
 
-После смены `env` сервер нужно перезапустить в настройках MCP.
+Restart the server in the MCP settings after changing `env`.
 
-## Как пользоваться
+## How to use it
 
-В чате: «разложи главную https://ramotion.com/ на секции».
+In chat: “Split the homepage https://ramotion.com/ into sections.”
 
-Модель вызовет `capture_page`, получит плитки страницы, разберёт их на секции и сохранит результат через `save_sections`. При следующем запросе той же страницы (любым пользователем с тем же кэшем) `capture_page` сразу вернёт сохранённый разбор и сообщит, что он из кэша.
+The model calls `capture_page`, receives the page tiles, splits them into sections, and stores the result with `save_sections`. The next request for the same page, from any user of the same cache, makes `capture_page` return the saved analysis and say that it came from cache.
 
-### Весь сайт: каталог уникальных секций
+### A whole site: catalog of unique sections
 
-В чате: «разложи сайт https://advectus.net/ на уникальные секции».
+In chat: “Split the site https://advectus.net/ into unique sections.”
 
-1. **Шаблоны.** Модель вызывает `discover_templates` и показывает список: форма адреса, сколько страниц, пример. `/work/firefox` и `/work/turo` — один шаблон `/work/:slug`. Верхний уровень не склеивается: `/about` и `/contact` остаются разными. Пагинация (`/blog/page/2`) и языковой префикс при нескольких языках входят в тот же шаблон.
-2. **Выбор.** Модель спрашивает: разобрать по одной странице каждого шаблона или только присланную ссылку. Съёмка начинается после ответа.
-3. **Страницы.** Для выбранных адресов модель вызывает `capture_page` и `save_sections`. Для каждой секции она пишет `layout` — описание только разметки, без текста и содержимого картинок.
-4. **Каталог.** Если разобрано несколько страниц, модель сама вызывает `build_catalog`: сервер отдаёт порцию ещё не учтённых секций (до 20, с миниатюрами) и уже известные типы с эталонными картинками. Модель группирует секции по разметке и сохраняет результат через `save_catalog`, затем повторяет, пока несгруппированных секций не останется.
-5. **Итог.** `get_catalog` возвращает список уникальных типов секций: название, разметку, варианты, сколько раз и на каких страницах встречается каждый тип.
+1. **Templates.** The model calls `discover_templates` and shows the list: URL shape, page count, and an example. `/work/firefox` and `/work/turo` are one template, `/work/:slug`. Top-level paths stay separate: `/about` and `/contact` remain different. Pagination (`/blog/page/2`) and a locale prefix, when several languages are present, stay inside the same template.
+2. **Choice.** The model asks whether to analyse one page of every template or only the URL that was sent. Capture starts after the answer.
+3. **Pages.** For the chosen URLs the model calls `capture_page` and `save_sections`. For each section it writes `layout`: markup only, with no copy and no description of what the pictures show.
+4. **Catalog.** When several pages have been analysed, the model calls `build_catalog` itself. The server returns the next batch of sections not yet in the catalog (up to 20, with thumbnails) and the known types with reference images. The model groups sections by markup and stores the result with `save_catalog`, then repeats until no sections are left ungrouped.
+5. **Result.** `get_catalog` returns the unique section types: name, layout, variants, how many times each type occurs, and on which pages.
 
-Правило группировки: один тип — это то, что можно сверстать одним компонентом с параметрами. Другой текст, фото, цвета, зеркальная раскладка, другое число карточек, тёмная или светлая тема, необязательная кнопка — это варианты одного типа. Другая структура (другая сетка, другой набор элементов, карусель вместо статичной сетки) — это другой тип. Шапка и футер сайта — по одному типу.
+Grouping rule: one type is something that can be built as one component with parameters. Different text, photos, colors, a mirrored arrangement, a different card count, a dark or light theme, or an optional button are variants of one type. A different structure (a different grid, a different set of elements, a carousel where there was a static grid) is a different type. The site header and the site footer are one type each.
 
-Каталог дополняется: после разбора новой страницы `build_catalog` покажет только её секции. Если страницу переразобрали (`force=true` и новый `save_sections`), её старые вхождения выпадают из каталога, а новые секции снова попадают в очередь.
+The catalog grows: after a new page is analysed, `build_catalog` shows only that page’s sections. If a page is analysed again (`force=true` and a new `save_sections`), its old occurrences drop out of the catalog and the new sections go back into the queue.
 
-## Инструменты
+## Tools
 
-| Инструмент | Что делает |
+| Tool | What it does |
 | --- | --- |
-| `capture_page(url, force?)` | Кэш-хит: вернёт сохранённые секции. Иначе: скриншот страницы плитками по ~1000px (до 12 плиток) плюс инструкция для модели. `force=true` снимает заново. |
-| `save_sections(url, sections[], model?)` | Сохраняет разбор модели: `caption`, `topPercent`, `bottomPercent`, `summary`, `layout`. Вырезает картинку каждой секции из полного скриншота и выдаёт секциям стабильные id. |
-| `get_analysis(url)` | Возвращает сохранённый разбор. |
-| `get_section_image(url, index)` | Отдаёт картинку одной секции. |
-| `list_analyses()` | Список страниц в кэше. |
-| `discover_pages(url)` | Находит страницы сайта по sitemap и ссылкам с главной. |
-| `discover_templates(url)` | Группирует страницы в шаблоны по форме адреса, без скриншотов. Для всего сайта вызывается первым. |
-| `build_catalog(site)` | Следующая порция несгруппированных секций сайта с миниатюрами плюс существующие типы с эталонами. |
-| `save_catalog(site, types[], model?)` | Сохраняет группировку: `key` существующего типа дополняет его, без `key` создаётся новый тип. Секция, привязанная к другому типу, переносится. |
-| `get_catalog(site, withImages?)` | Каталог уникальных секций сайта: тип, разметка, варианты, число вхождений и страницы. |
+| `capture_page(url, force?)` | On a cache hit, returns the saved sections. Otherwise returns a screenshot in tiles of about 1000px (up to 12 tiles) plus instructions for the model. `force=true` captures again. |
+| `save_sections(url, sections[], model?)` | Stores the model’s split: `caption`, `topPercent`, `bottomPercent`, `summary`, `layout`. Crops one image per section from the full screenshot and assigns stable ids. |
+| `get_analysis(url)` | Returns the stored split. |
+| `get_section_image(url, index)` | Returns the image of one section. |
+| `list_analyses()` | Lists pages in the cache. |
+| `discover_pages(url)` | Finds site pages from the sitemap and homepage links. |
+| `discover_templates(url)` | Groups pages into templates by URL shape, without screenshots. Call this first for a whole site. |
+| `build_catalog(site)` | The next batch of ungrouped sections for a site, with thumbnails, plus existing types and their reference images. |
+| `save_catalog(site, types[], model?)` | Stores the grouping. Passing `key` extends an existing type; omitting `key` creates a new type. A section assigned to another type is moved. |
+| `get_catalog(site, withImages?)` | The catalog of unique section types: type, layout, variants, occurrence count, and pages. |
 
-## Что лежит в кэше
+## Cache layout
 
-Все страницы одного сайта лежат под ключом с именем хоста, внутри — ключ страницы: её путь читаемым slug плюс короткий хэш URL (чтобы не слипались страницы, отличающиеся только регистром или спецсимволами). В бакете это те же пути объектов. Например:
+Every page of one site lives under a key named after the host. Inside it, the page key is a readable slug of the path plus a short hash of the URL, so pages that differ only by case or special characters do not collapse. The bucket uses the same object keys. For example:
 
 ```
 .cache/
@@ -99,30 +99,30 @@ npm run playwright:install
     case-studies_alomere-3f182e7d/
 ```
 
-Внутри папки страницы:
+Inside a page folder:
 
-- `page.png` — полный скриншот, ширина 1440px, высота до 16000px
-- `tiles/tile-N.jpg` — плитки, которые уходят модели
-- `capture.json` — метаданные снимка
-- `analysis.json` — разбор на секции, кто (какая модель) и когда его сделал
-- `sections/section-N.png` — вырезанные секции
+- `page.png` — the full screenshot, 1440px wide, up to 16000px tall
+- `tiles/tile-N.jpg` — the tiles sent to the model
+- `capture.json` — screenshot metadata
+- `analysis.json` — the section split, which model made it, and when
+- `sections/section-N.png` — the cropped sections
 
-В папке сайта:
+Inside the site folder:
 
-- `catalog.json` — каталог уникальных секций сайта
-- `catalog/<key>.png` — эталонная картинка каждого типа
+- `catalog.json` — the catalog of unique sections for the site
+- `catalog/<key>.png` — the reference image of each type
 
-## Особенности съёмки
+## Capture details
 
-- Страница сначала прокручивается до конца, чтобы сработали lazy-load, затем снимается экран за экраном (1440×900) при реальной прокрутке и склеивается. Полностраничный скриншот Chromium делается при `scrollY = 0`, и всё, что анимируется от позиции скролла (reveal, scrub), на нём остаётся скрытым.
-- Анимации и transition отключаются, sticky-шапки превращаются в обычные блоки, оверлеи меню и cookie-баннеры скрываются.
-- Headless Chromium не проигрывает H.264: `<video>` с `poster` заменяются на картинку постера, чтобы карточки не оставались пустыми.
-- Трекеры и рекламные скрипты блокируются.
-- Съёмка одной страницы занимает 20–60 секунд.
+- The page is scrolled to the bottom first so lazy-load can run, then captured screen by screen (1440×900) at the real scroll position and stitched. A Chromium full-page screenshot is taken at `scrollY = 0`, so anything animated from scroll position (reveal, scrub) stays hidden on it.
+- Animations and transitions are disabled, sticky headers become normal blocks, and menu overlays and cookie banners are hidden.
+- Headless Chromium does not play H.264. A `<video>` that has a `poster` is replaced with that poster image so cards do not stay empty.
+- Trackers and ad scripts are blocked.
+- Capturing one page takes 20–60 seconds.
 
-## Разработка
+## Development
 
 ```bash
 npm run typecheck
-npm start   # stdio-сервер; логи идут в stderr
+npm start   # stdio server; logs go to stderr
 ```
