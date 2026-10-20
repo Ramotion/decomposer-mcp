@@ -29,6 +29,30 @@ import {
 } from "./catalog";
 import { discoverPages } from "./engine/discoverPages";
 import { analyzeLog } from "./engine/logger";
+import {
+  DEFAULT_BATCH_SIZE,
+  DEFAULT_TOP,
+  MAX_BATCH_SIZE,
+  PAGES_PER_CHAT,
+  type PlanReport,
+  type Scope,
+  type SitePlan,
+  analysedUrls,
+  batchRemaining,
+  itemsFromTemplates,
+  itemsFromUrls,
+  markDone,
+  newPlan,
+  pendingUrls,
+  planReport,
+  readPlan,
+  readTemplates,
+  releaseNextBatch,
+  saveTemplates,
+  scaleSummary,
+  templatesForScope,
+  writePlan,
+} from "./plan";
 import { assertCacheConfig, cacheUri, describeCache, joinKey, materialize, publishFile } from "./store";
 import { discoverTemplates } from "./templates";
 
@@ -97,23 +121,145 @@ function cachedAnalysisMessage(analysis: Analysis): string {
 assertCacheConfig();
 analyzeLog("cache", describeCache());
 
+const SITE_FLOW =
+  "Whole site or several pages: call discover_templates first, even if the user said 'the whole site'. " +
+  "It returns a scale summary with scope options, page counts, coverage, capture time, images and a rough token estimate. " +
+  "Present it in the user's language: how big the site is, what each option covers, how long it takes, roughly how many tokens, " +
+  "and the recommended option with its reason. Warn plainly when an option is large. " +
+  "Then ask which pages to analyse and how many pages per batch (default " + DEFAULT_BATCH_SIZE + "). " +
+  "Never pick the scope yourself and never start capturing before the user answers. " +
+  "Call start_site_plan with their choice. The server releases pages in batches and refuses capture_page for pages outside the current batch. " +
+  "After every batch it returns a checkpoint: run build_catalog and save_catalog until nothing is pending, call get_site_plan, " +
+  "show progress, site coverage, new section types from the last batch, what is left and its estimate, then ask whether to continue, stop, or change the plan. " +
+  "Call continue_plan only after the user says so. Do not ask to continue between pages inside a batch. " +
+  "When the checkpoint says adviseNewChat, suggest moving to a new chat: the plan is stored in the shared cache and a new chat resumes it with get_site_plan. " +
+  "When lowYield is true, say that the last batches added almost no new section types and suggest stopping. ";
+
 const server = new McpServer(
-  { name: "section-decompose", version: "2.1.0" },
+  { name: "section-decompose", version: "2.2.0" },
   {
     instructions:
       "Break a web page into unique visual sections for a human developer to estimate later. " +
       "This server only captures screenshots with Playwright and keeps a shared cache; it does not call any model. " +
       MODEL_ADVICE + " " +
-      "Workflow: call capture_page(url). If it returns a cached analysis, present it and say it is from cache. " +
+      "One page: call capture_page(url). If it returns a cached analysis, present it and say it is from cache. " +
       "Otherwise it returns page tiles as images: analyse them yourself, then call save_sections to store the result. " +
-      "Use discover_pages to list site pages, get_analysis to read a stored result, get_section_image to show one section. " +
-      "When the user asks to decompose a whole site: call discover_templates first. Show the template list (pattern, page count, example URL) and ask whether to analyse one example page of every template or only the URL they sent. " +
-      "Do not capture any page until they answer. " +
-      "If they choose every template, run capture_page and save_sections for each exampleUrl, then build_catalog and save_catalog until nothing is pending, and present get_catalog. " +
-      "If they choose only their URL, analyse that single page and do not build a catalog. " +
-      "Never estimate cost, hours, or complexity.",
+      SITE_FLOW +
+      "Use get_analysis to read a stored result, get_section_image to show one section, list_analyses to see the cache. " +
+      "The time and token figures are estimates of this analysis run only. " +
+      "Never estimate the cost, hours, or complexity of building the site.",
   },
 );
+
+/** Сколько новых съёмок без плана допускается на сайт за один запуск сервера. */
+const UNPLANNED_CAPTURE_LIMIT = 3;
+const unplannedCaptures = new Map<string, Set<string>>();
+
+function planBlock(text: string): ToolResult {
+  return textResult(text, true);
+}
+
+async function catalogSnapshot(site: string) {
+  const state = await collectSiteSections(site);
+  if (state.sections.length === 0) return { typeCount: null, pendingSections: null };
+  const status = catalogStatus(state, await readCatalog(site));
+  return { typeCount: status.catalog?.typeCount ?? 0, pendingSections: status.pending.length };
+}
+
+function checkpointMessage(report: PlanReport): string {
+  if (report.status === "done") {
+    return (
+      "The plan is finished. Run build_catalog and save_catalog until nothing is pending, then present get_catalog. " +
+      "Tell the user how much of the site the plan covered."
+    );
+  }
+  if (report.status === "checkpoint") {
+    const parts = [
+      `Checkpoint after batch ${report.lastBatch?.index ?? "?"}. Stop capturing.`,
+      "Run build_catalog and save_catalog until nothing is pending, then call get_site_plan for the updated numbers.",
+      "Show the user the progress, site coverage, new section types from the last batch, the remaining pages and their estimate.",
+      "Ask whether to continue with the next batch, stop here, or change the plan. Call continue_plan only after they say so.",
+    ];
+    if (report.lowYield) parts.push("The last batches added almost no new section types: suggest stopping.");
+    if (report.adviseNewChat) {
+      parts.push(
+        `About ${PAGES_PER_CHAT} pages of screenshots are in this chat already: suggest continuing in a new chat, ` +
+          "where get_site_plan resumes the plan from the shared cache.",
+      );
+    }
+    return parts.join(" ");
+  }
+  if (report.status === "stopped") {
+    return "The plan is stopped. Present get_catalog. If the user wants more, call continue_plan to resume or start_site_plan for a new plan.";
+  }
+  return `Batch in progress: capture and save these pages one after another without asking in between: ${report.currentBatch.join(", ")}.`;
+}
+
+async function planResult(plan: SitePlan, extra: Record<string, unknown> = {}): Promise<ToolResult> {
+  const report = planReport(plan, await catalogSnapshot(plan.site));
+  return jsonResult({ ...report, ...extra, next: checkpointMessage(report) });
+}
+
+type ScopeChoice = { scope: Scope; batchSize?: number; patterns?: string[]; top?: number };
+
+/**
+ * Если клиент умеет elicitation, спрашиваем объём прямо у пользователя, в обход модели.
+ * null — клиент не умеет или пользователь закрыл форму: тогда спрашивает модель.
+ */
+async function askScope(summary: ReturnType<typeof scaleSummary>, site: string): Promise<ScopeChoice | null> {
+  const caps = server.server.getClientCapabilities();
+  if (!caps?.elicitation || (caps.elicitation as { form?: unknown }).form === undefined) return null;
+  const choices = summary.options.filter((item) => item.scope !== "patterns" && item.scope !== "url");
+  if (choices.length === 0) return null;
+  const lines = choices.map(
+    (item) =>
+      `• ${item.label}: ${item.estimate.newCaptures} new pages, ${item.coveragePercent}% of the site, ` +
+      `${item.estimate.captureMinutes} min capture, ${item.estimate.inputTokens} tokens`,
+  );
+  try {
+    const result = await server.server.elicitInput(
+      {
+        mode: "form",
+        message:
+          `${site}: ${summary.sitePages} pages, ${summary.templates} templates. Analysing many pages takes a long time and many tokens.\n` +
+          lines.join("\n") +
+          `\nRecommended: ${summary.recommended}. ${summary.recommendedReason}`,
+        requestedSchema: {
+          type: "object",
+          properties: {
+            scope: {
+              type: "string",
+              title: "What to analyse",
+              oneOf: [
+                ...choices.map((item) => ({ const: item.scope, title: item.label })),
+                { const: "url", title: "Only the URL I sent" },
+              ],
+              default: summary.recommended,
+            },
+            batchSize: {
+              type: "number",
+              title: "Pages per batch before I check in with you",
+              minimum: 1,
+              maximum: MAX_BATCH_SIZE,
+              default: DEFAULT_BATCH_SIZE,
+            },
+          },
+          required: ["scope"],
+        },
+      },
+      { timeout: 10 * 60_000 },
+    );
+    if (result.action !== "accept" || !result.content) return null;
+    const scope = String(result.content.scope ?? "");
+    const batchSize = Number(result.content.batchSize ?? DEFAULT_BATCH_SIZE);
+    if (scope === "url") return { scope: "urls", batchSize };
+    if (scope === "all" || scope === "repeated" || scope === "top") return { scope, batchSize, top: DEFAULT_TOP };
+    return null;
+  } catch (error) {
+    analyzeLog("elicitation недоступна", errorMessage(error));
+    return null;
+  }
+}
 
 server.registerTool(
   "discover_pages",
@@ -145,29 +291,339 @@ server.registerTool(
   {
     title: "Discover templates",
     description:
-      "Group a site's pages into layout templates by URL shape, without screenshots. " +
-      "Many pages like /work/firefox and /work/turo become one template /work/:slug with an example URL. " +
-      "When the user asks to decompose a whole site, call this first, show the list, and ask whether to analyse one example of every template or only their URL. Do not capture pages before they answer.",
+      "Group a site's pages into layout templates by URL shape, without screenshots, and return a scale summary: " +
+      "page and template counts, site coverage, cached pages, capture time, images and a rough token estimate for each scope option, " +
+      "plus a recommended option. Many pages like /work/firefox and /work/turo become one template /work/:slug. " +
+      "Call this first whenever the user asks for a whole site or several pages. Do not capture pages before the user picks a scope.",
     inputSchema: {
       url: z.string().min(1).describe("Any page URL of the site, including https://"),
     },
-    annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: true },
+    annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: true },
   },
   async ({ url }) => {
     try {
+      const requested = normalizeUrl(url);
       const report = await discoverTemplates(url);
-      return jsonResult({
-        ...report,
-        next:
-          "Show the user this template list and ask: analyse one example page of every template, or only the URL they sent. " +
-          "Do not call capture_page until they answer. " +
-          "For every template, the page to capture is exampleUrl.",
-      });
+      const site = await saveTemplates(report);
+      const cached = await analysedUrls(site, [
+        requested,
+        ...report.templates.map((template) => normalizeUrl(template.exampleUrl)),
+      ]);
+      const summary = scaleSummary(report, requested, cached);
+      const existing = await readPlan(site);
+      const activePlan =
+        existing && existing.status !== "done" && existing.status !== "stopped"
+          ? planReport(existing, await catalogSnapshot(site))
+          : null;
+
+      const shown = report.templates.slice(0, 60).map((template) => ({
+        pattern: template.pattern,
+        pageCount: template.pageCount,
+        exampleUrl: template.exampleUrl,
+        cached: cached.has(normalizeUrl(template.exampleUrl)),
+      }));
+      const payload = {
+        site,
+        siteUrl: report.siteUrl,
+        scale: summary,
+        templates: shown,
+        templatesOmitted: Math.max(0, report.templates.length - shown.length),
+        ...(activePlan ? { existingPlan: activePlan } : {}),
+      };
+
+      if (summary.large && !activePlan) {
+        const choice = await askScope(summary, site);
+        if (choice) {
+          const plan = await createPlan(site, report.siteUrl, report.pageCount, choice, requested);
+          const snapshot = await catalogSnapshot(site);
+          const first = releaseNextBatch(plan, await analysedUrls(site, pendingUrls(plan)), snapshot.typeCount ?? 0);
+          await writePlan(plan);
+          return jsonResult({
+            ...payload,
+            planCreatedFromUserChoice: true,
+            plan: planReport(plan, snapshot),
+            next:
+              first.length === 0
+                ? `The user chose "${plan.scopeLabel}". Every page of it is already in the shared cache: run build_catalog and present get_catalog.`
+                : `The user chose "${plan.scopeLabel}" with batches of ${plan.batchSize} in a form. Tell them the plan briefly, ` +
+                  `then capture and save this batch without asking in between: ${first.join(", ")}.`,
+          });
+        }
+      }
+
+      const next = activePlan
+        ? "A plan for this site already exists. Show its progress and ask whether to continue it (continue_plan) or replace it with a new scope (start_site_plan with replace=true)."
+        : summary.large
+          ? "This is a large site. Show the user the scale and every option in scale.options with its coverage, capture time and token estimate, " +
+            "warn about options marked with warning, name the recommended option with recommendedReason, and offer to pick templates from the list. " +
+            `Ask which scope and how many pages per batch (default ${DEFAULT_BATCH_SIZE}). Then call start_site_plan. Do not call capture_page before that.`
+          : "This site is small. Show the templates and the estimate, recommend analysing every template, and ask the user to confirm or pick fewer. Then call start_site_plan.";
+      return jsonResult({ ...payload, next });
     } catch (error) {
       return textResult(`discover_templates failed: ${errorMessage(error)}`, true);
     }
   },
 );
+
+async function createPlan(
+  site: string,
+  siteUrl: string,
+  sitePageCount: number | null,
+  choice: ScopeChoice & { urls?: string[] },
+  requestedUrl?: string,
+): Promise<SitePlan> {
+  const batchSize = Math.min(MAX_BATCH_SIZE, Math.max(1, Math.round(choice.batchSize ?? DEFAULT_BATCH_SIZE)));
+  const stored = await readTemplates(site);
+  let items;
+  let scopeLabel: string;
+  if (choice.scope === "urls") {
+    const urls = choice.urls?.length ? choice.urls : requestedUrl ? [requestedUrl] : [];
+    if (urls.length === 0) throw new Error("scope urls needs at least one URL");
+    for (const raw of urls) {
+      if (siteDirName(raw) !== site) throw new Error(`${raw} is not a page of ${site}`);
+    }
+    items = itemsFromUrls(urls, stored?.templates ?? null);
+    scopeLabel = urls.length === 1 ? `one page: ${normalizeUrl(urls[0])}` : `${urls.length} chosen pages`;
+  } else {
+    if (!stored) throw new Error(`no template list for ${site}; call discover_templates first`);
+    const chosen = templatesForScope(stored.templates, choice.scope, { top: choice.top, patterns: choice.patterns });
+    if (chosen.length === 0) throw new Error("the chosen scope has no templates");
+    items = itemsFromTemplates(chosen);
+    scopeLabel =
+      choice.scope === "all"
+        ? `every template (${chosen.length})`
+        : choice.scope === "repeated"
+          ? `homepage and repeated templates (${chosen.length})`
+          : choice.scope === "top"
+            ? `the ${chosen.length} largest templates`
+            : `${chosen.length} chosen templates`;
+  }
+  return newPlan({
+    site,
+    siteUrl,
+    scope: choice.scope,
+    scopeLabel,
+    batchSize,
+    sitePageCount: sitePageCount ?? stored?.pageCount ?? null,
+    items,
+  });
+}
+
+server.registerTool(
+  "start_site_plan",
+  {
+    title: "Start site plan",
+    description:
+      "Store the analysis plan the user approved for one site and release the first batch of pages. " +
+      "Call only after showing the discover_templates summary and getting the user's answer. " +
+      "scope: all | repeated (homepage and templates with 2+ pages) | top (largest N templates) | patterns (templates the user picked) | urls (explicit pages). " +
+      "The server then allows capture_page only for pages of the current batch and stops at a checkpoint after each batch.",
+    inputSchema: {
+      site: z.string().min(1).describe("Site host or any URL of the site"),
+      scope: z.enum(["all", "repeated", "top", "patterns", "urls"]).describe("What the user chose to analyse"),
+      batchSize: z
+        .number()
+        .int()
+        .min(1)
+        .max(MAX_BATCH_SIZE)
+        .optional()
+        .describe(`Pages per batch before the checkpoint, default ${DEFAULT_BATCH_SIZE}`),
+      top: z.number().int().min(1).max(500).optional().describe(`For scope top: how many templates, default ${DEFAULT_TOP}`),
+      patterns: z.array(z.string()).max(500).optional().describe("For scope patterns: template patterns exactly as listed"),
+      urls: z.array(z.string()).max(500).optional().describe("For scope urls: page URLs"),
+      replace: z.boolean().optional().describe("Replace an unfinished plan of this site"),
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
+  },
+  async ({ site, scope, batchSize, top, patterns, urls, replace }) => {
+    try {
+      const siteKey = siteKeyFromInput(site);
+      const existing = await readPlan(siteKey);
+      if (existing && existing.status !== "done" && existing.status !== "stopped" && !replace) {
+        return planBlock(
+          `${siteKey} already has an unfinished plan (${existing.scopeLabel}, ${pendingUrls(existing).length} pages left). ` +
+            "Ask the user whether to continue it (continue_plan) or replace it (start_site_plan with replace=true).",
+        );
+      }
+      const stored = await readTemplates(siteKey);
+      const siteUrl = stored?.siteUrl ?? `https://${siteKey}/`;
+      const plan = await createPlan(siteKey, siteUrl, stored?.pageCount ?? null, { scope, batchSize, top, patterns, urls });
+      const snapshot = await catalogSnapshot(siteKey);
+      releaseNextBatch(plan, await analysedUrls(siteKey, pendingUrls(plan)), snapshot.typeCount ?? 0);
+      await writePlan(plan);
+      return planResult(plan, { planCreated: true, totalPages: plan.items.length });
+    } catch (error) {
+      return textResult(`start_site_plan failed: ${errorMessage(error)}`, true);
+    }
+  },
+);
+
+server.registerTool(
+  "continue_plan",
+  {
+    title: "Continue plan",
+    description:
+      "Release the next batch of the site plan after the user agreed at a checkpoint, or resume a stopped plan. " +
+      "Optionally change the batch size or skip pages the user does not want.",
+    inputSchema: {
+      site: z.string().min(1).describe("Site host or any URL of the site"),
+      batchSize: z.number().int().min(1).max(MAX_BATCH_SIZE).optional().describe("New batch size from now on"),
+      skip: z.array(z.string()).max(500).optional().describe("Page URLs or template patterns to drop from the plan"),
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
+  },
+  async ({ site, batchSize, skip }) => {
+    try {
+      const siteKey = siteKeyFromInput(site);
+      const plan = await readPlan(siteKey);
+      if (!plan) return planBlock(`no plan for ${siteKey}; call discover_templates and start_site_plan`);
+      if (plan.status === "active" && batchRemaining(plan).length > 0) {
+        return planBlock(
+          `The current batch is not finished: ${batchRemaining(plan).join(", ")}. Capture and save these pages first.`,
+        );
+      }
+      if (batchSize) plan.batchSize = batchSize;
+      if (skip?.length) {
+        const wanted = new Set(skip.map((value) => (/^https?:\/\//i.test(value) ? normalizeUrl(value) : value)));
+        for (const item of plan.items) {
+          if (item.status === "pending" && (wanted.has(item.url) || (item.pattern && wanted.has(item.pattern)))) {
+            item.status = "skipped";
+          }
+        }
+      }
+      const snapshot = await catalogSnapshot(siteKey);
+      const next = releaseNextBatch(plan, await analysedUrls(siteKey, pendingUrls(plan)), snapshot.typeCount ?? 0);
+      await writePlan(plan);
+      return planResult(plan, next.length === 0 ? { finished: true } : {});
+    } catch (error) {
+      return textResult(`continue_plan failed: ${errorMessage(error)}`, true);
+    }
+  },
+);
+
+server.registerTool(
+  "stop_plan",
+  {
+    title: "Stop plan",
+    description: "Stop the site plan when the user wants to finish early. Saved pages and the catalog stay in the shared cache.",
+    inputSchema: { site: z.string().min(1).describe("Site host or any URL of the site") },
+    annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
+  },
+  async ({ site }) => {
+    try {
+      const siteKey = siteKeyFromInput(site);
+      const plan = await readPlan(siteKey);
+      if (!plan) return planBlock(`no plan for ${siteKey}`);
+      plan.status = plan.status === "done" ? "done" : "stopped";
+      plan.currentBatch = [];
+      await writePlan(plan);
+      return planResult(plan);
+    } catch (error) {
+      return textResult(`stop_plan failed: ${errorMessage(error)}`, true);
+    }
+  },
+);
+
+server.registerTool(
+  "get_site_plan",
+  {
+    title: "Get site plan",
+    description:
+      "Read the analysis plan of a site from the shared cache: progress, site coverage, catalog size, new section types in the last batch, " +
+      "what is left with its estimate, and what to do next. Use it at checkpoints and to resume a plan in a new chat.",
+    inputSchema: { site: z.string().min(1).describe("Site host or any URL of the site") },
+    annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
+  },
+  async ({ site }) => {
+    try {
+      const siteKey = siteKeyFromInput(site);
+      const plan = await readPlan(siteKey);
+      if (!plan) return textResult(`no plan for ${siteKey}; call discover_templates first`, true);
+      return planResult(plan);
+    } catch (error) {
+      return textResult(errorMessage(error), true);
+    }
+  },
+);
+
+type Gate = { blocked: ToolResult | null; planned: boolean };
+
+/** Можно ли снимать страницу: план, порция и лимит съёмок без плана. */
+async function captureGate(url: string): Promise<Gate> {
+  const site = siteDirName(url);
+  const plan = await readPlan(site);
+  if (plan && (plan.status === "active" || plan.status === "checkpoint")) {
+    const item = plan.items.find((entry) => entry.url === url);
+    if (plan.status === "checkpoint") {
+      return {
+        planned: true,
+        blocked: planBlock(
+          `Checkpoint for ${site}: the batch is finished. Stop capturing, run build_catalog and save_catalog, call get_site_plan, ` +
+            "show the user the progress and ask whether to continue. Call continue_plan only after they agree.",
+        ),
+      };
+    }
+    if (!item) {
+      return {
+        planned: true,
+        blocked: planBlock(
+          `${url} is not in the approved plan for ${site} (${plan.scopeLabel}). Ask the user before adding pages: ` +
+            "start_site_plan with replace=true and a new scope, or finish the current plan first.",
+        ),
+      };
+    }
+    if (item.status === "pending" && !plan.currentBatch.includes(url)) {
+      return {
+        planned: true,
+        blocked: planBlock(
+          `${url} is in the plan but not in the current batch. Capture the current batch first: ${batchRemaining(plan).join(", ")}.`,
+        ),
+      };
+    }
+    return { planned: true, blocked: null };
+  }
+  const seen = unplannedCaptures.get(site) ?? new Set<string>();
+  if (!seen.has(url) && seen.size >= UNPLANNED_CAPTURE_LIMIT) {
+    return {
+      planned: false,
+      blocked: planBlock(
+        `${seen.size} pages of ${site} were captured in this session without a plan. ` +
+          "Before capturing more, call discover_templates, show the user the scale and the estimate, and start an approved plan with start_site_plan.",
+      ),
+    };
+  }
+  return { planned: false, blocked: null };
+}
+
+function noteUnplannedCapture(url: string): void {
+  const site = siteDirName(url);
+  const seen = unplannedCaptures.get(site) ?? new Set<string>();
+  seen.add(url);
+  unplannedCaptures.set(site, seen);
+}
+
+/** Страница разобрана: отмечаем в плане и, если порция закрыта, отдаём контрольную точку. */
+async function recordPlanProgress(url: string, info: { cached: boolean; sectionCount: number }) {
+  const site = siteDirName(url);
+  const plan = await readPlan(site);
+  if (!plan || (plan.status !== "active" && plan.status !== "checkpoint")) return null;
+  const result = markDone(plan, url, info);
+  if (!result.inPlan) return null;
+  await writePlan(plan);
+  if (result.batchComplete || result.planComplete) {
+    const report = planReport(plan, await catalogSnapshot(site));
+    return { plan: report, next: checkpointMessage(report) };
+  }
+  // Внутри порции каталог не пересчитываем: на бакете это чтение всех разборов сайта.
+  const report = planReport(plan, { typeCount: null, pendingSections: null });
+  if (result.batchRemaining.length === 0) {
+    return { plan: { progress: report.progress }, next: checkpointMessage(report) };
+  }
+  return {
+    plan: { progress: report.progress, batchRemaining: result.batchRemaining },
+    next: `Continue with the next page of this batch without asking: ${result.batchRemaining[0]}.`,
+  };
+}
 
 server.registerTool(
   "capture_page",
@@ -197,18 +653,23 @@ server.registerTool(
     if (!force) {
       const cached = await readAnalysis(normalized);
       if (cached) {
+        const progress = await recordPlanProgress(normalized, { cached: true, sectionCount: cached.sectionCount });
         return {
           content: [
             { type: "text", text: cachedAnalysisMessage(cached) },
             { type: "text", text: JSON.stringify(cached, null, 2) },
+            ...(progress ? [{ type: "text" as const, text: JSON.stringify(progress, null, 2) }] : []),
           ],
         };
       }
     }
 
     try {
+      const gate = await captureGate(normalized);
+      if (gate.blocked) return gate.blocked;
       const existing = force ? null : await readCapture(normalized);
       const meta = existing ?? (await capturePage(normalized)).meta;
+      if (!gate.planned) noteUnplannedCapture(normalized);
 
       const content: ToolContent[] = [
         {
@@ -299,6 +760,7 @@ server.registerTool(
       };
       await writeAnalysis(normalized, analysis);
       const missingLayout = analysis.sections.filter((section) => !section.layout).length;
+      const progress = await recordPlanProgress(normalized, { cached: false, sectionCount: analysis.sectionCount });
       return jsonResult({
         saved: true,
         pageUrl: analysis.pageUrl,
@@ -308,7 +770,13 @@ server.registerTool(
         ...(missingLayout > 0
           ? { note: `${missingLayout} sections have no layout text; the site catalog groups better with it` }
           : {}),
-        next: `If you are decomposing several pages of ${siteDirName(normalized)}, continue with the next page, then call build_catalog.`,
+        ...(progress
+          ? progress
+          : {
+              next:
+                `Single page saved. If the user wants more pages of ${siteDirName(normalized)}, call discover_templates, ` +
+                "show the scale and the estimate, and agree on a plan before capturing more.",
+            }),
       });
     } catch (error) {
       return textResult(`save_sections failed: ${errorMessage(error)}`, true);
@@ -540,6 +1008,8 @@ server.registerTool(
       const siteKey = siteKeyFromInput(site);
       const state = await collectSiteSections(siteKey);
       const result = await mergeCatalog(state, types, model?.trim() || null);
+      const plan = await readPlan(siteKey);
+      const atCheckpoint = plan && (plan.status === "checkpoint" || plan.status === "done");
       return jsonResult({
         saved: true,
         site: state.site,
@@ -549,7 +1019,12 @@ server.registerTool(
         extendedTypes: result.extended,
         movedSections: result.moved,
         pendingSections: result.pendingLeft,
-        next: result.pendingLeft > 0 ? "Call build_catalog for the next batch." : "Done. Call get_catalog to present the result.",
+        next:
+          result.pendingLeft > 0
+            ? "Call build_catalog for the next batch."
+            : atCheckpoint
+              ? "Catalog is up to date. Call get_site_plan and show the user the checkpoint before doing anything else."
+              : "Done. Call get_catalog to present the result.",
       });
     } catch (error) {
       return textResult(`save_catalog failed: ${errorMessage(error)}`, true);

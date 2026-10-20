@@ -62,11 +62,38 @@ The model calls `capture_page`, receives the page tiles, splits them into sectio
 
 In chat: “Split the site https://advectus.net/ into unique sections.”
 
-1. **Templates.** The model calls `discover_templates` and shows the list: URL shape, page count, and an example. `/work/firefox` and `/work/turo` are one template, `/work/:slug`. Top-level paths stay separate: `/about` and `/contact` remain different. Pagination (`/blog/page/2`) and a locale prefix, when several languages are present, stay inside the same template.
-2. **Choice.** The model asks whether to analyse one page of every template or only the URL that was sent. Capture starts after the answer.
-3. **Pages.** For the chosen URLs the model calls `capture_page` and `save_sections`. For each section it writes `layout`: markup only, with no copy and no description of what the pictures show.
-4. **Catalog.** When several pages have been analysed, the model calls `build_catalog` itself. The server returns the next batch of sections not yet in the catalog (up to 20, with thumbnails) and the known types with reference images. The model groups sections by markup and stores the result with `save_catalog`, then repeats until no sections are left ungrouped.
+1. **Templates and scale.** The model calls `discover_templates`. Pages are grouped into templates by URL shape: `/work/firefox` and `/work/turo` are one template, `/work/:slug`. Top-level paths stay separate: `/about` and `/contact` remain different. Pagination (`/blog/page/2`) and a locale prefix, when several languages are present, stay inside the same template. The server also returns a scale summary: how many pages and templates the site has, how many templates are repeated, what is already in the shared cache, and an estimate for each scope option.
+2. **Plan.** The model shows the scale and the options, names the recommended one, and asks what to analyse and how many pages per batch. It never picks the scope itself. When the client supports MCP elicitation, the server shows the user this choice as a form directly. The approved plan is stored with `start_site_plan`.
+3. **Batches.** The server releases pages in batches (5 by default). For each page the model calls `capture_page` and `save_sections` without asking in between. For each section it writes `layout`: markup only, with no copy and no description of what the pictures show.
+4. **Checkpoint.** After each batch the server stops capturing. The model updates the catalog with `build_catalog` and `save_catalog`, then shows the checkpoint from `get_site_plan`: progress, site coverage, new section types from the last batch, and what is left with its estimate. It asks whether to continue (`continue_plan`), stop (`stop_plan`), or change the plan.
 5. **Result.** `get_catalog` returns the unique section types: name, layout, variants, how many times each type occurs, and on which pages.
+
+#### Scope options
+
+| Scope | What it covers |
+| --- | --- |
+| Only the sent URL | One page, no catalog |
+| `repeated` | The homepage and every template with 2+ pages |
+| `top` | The N largest templates (10 by default) |
+| `patterns` | Templates the user picks from the list |
+| `urls` | Pages the user lists |
+| `all` | Every template, one example page each |
+
+The server recommends a scope. For a small site it recommends every template. For a larger one it recommends the repeated templates, which usually cover most of the site, because single-page templates are mostly one-off landing pages that add few new section types. When even the repeated set is long, it recommends starting with the largest templates.
+
+#### Why batches and checkpoints
+
+Every analysed page puts 6–12 screenshots into the chat. After roughly 10 pages the chat context is heavy, and a long run can stop before the site is done. So:
+
+- capture happens in batches, and the server refuses `capture_page` for pages outside the current batch or the approved plan;
+- without a plan, the server allows at most 3 new captures per site per session, then asks for a plan;
+- after every batch the user sees progress and decides whether to go on;
+- when the last batches added almost no new section types, the checkpoint suggests stopping;
+- after about 10 captured pages the checkpoint suggests moving to a new chat. The plan lives in the shared cache next to the catalog (`plan.json`), so a new chat resumes it with `get_site_plan`, and pages someone else already analysed are taken from cache.
+
+#### Estimates
+
+The time and token figures are estimates of this analysis run, not of building the site. Capture time is 20–60 seconds per page. Images and tokens are counted from the screenshots and catalog thumbnails the model receives. The token figure is a rough range because it depends on the model.
 
 Grouping rule: one type is something that can be built as one component with parameters. Different text, photos, colors, a mirrored arrangement, a different card count, a dark or light theme, or an optional button are variants of one type. A different structure (a different grid, a different set of elements, a carousel where there was a static grid) is a different type. The site header and the site footer are one type each.
 
@@ -82,7 +109,11 @@ The catalog grows: after a new page is analysed, `build_catalog` shows only that
 | `get_section_image(url, index)` | Returns the image of one section. |
 | `list_analyses()` | Lists pages in the cache. |
 | `discover_pages(url)` | Finds site pages from the sitemap and homepage links. |
-| `discover_templates(url)` | Groups pages into templates by URL shape, without screenshots. Call this first for a whole site. |
+| `discover_templates(url)` | Groups pages into templates by URL shape, without screenshots, and returns the scale summary with scope options and estimates. Call this first for a whole site. |
+| `start_site_plan(site, scope, batchSize?, top?, patterns?, urls?, replace?)` | Stores the scope the user approved and releases the first batch. |
+| `continue_plan(site, batchSize?, skip?)` | Releases the next batch after the user agrees at a checkpoint. Can change the batch size or drop pages and templates. |
+| `stop_plan(site)` | Stops the plan early. Saved pages and the catalog stay in cache. |
+| `get_site_plan(site)` | Progress, site coverage, catalog size, new types in the last batch, what is left, and what to do next. Resumes a plan in a new chat. |
 | `build_catalog(site)` | The next batch of ungrouped sections for a site, with thumbnails, plus existing types and their reference images. |
 | `save_catalog(site, types[], model?)` | Stores the grouping. Passing `key` extends an existing type; omitting `key` creates a new type. A section assigned to another type is moved. |
 | `get_catalog(site, withImages?)` | The catalog of unique section types: type, layout, variants, occurrence count, and pages. |
@@ -111,6 +142,8 @@ Inside the site folder:
 
 - `catalog.json` — the catalog of unique sections for the site
 - `catalog/<key>.png` — the reference image of each type
+- `templates.json` — the last template list from `discover_templates`
+- `plan.json` — the approved analysis plan: pages, batches, and progress
 
 ## Capture details
 
