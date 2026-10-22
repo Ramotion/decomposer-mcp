@@ -99,18 +99,34 @@ Grouping rule: one type is something that can be built as one component with par
 
 The catalog grows: after a new page is analysed, `build_catalog` shows only that page’s sections. If a page is analysed again (`force=true` and a new `save_sections`), its old occurrences drop out of the catalog and the new sections go back into the queue.
 
+### Cache age and layout changes
+
+Sites change. A cached analysis older than 30 days (`SECTION_STALE_DAYS`) is checked against the live page before it is returned:
+
+1. The server captures the top of the live page again (about 20–40 seconds, no tokens).
+2. It compares the first 3 cached sections that are at least 120px tall with the same part of the live page. The comparison looks at structure, not pixels: block edges, columns and gaps in a downscaled outline, plus the page skeleton (blocks, column count, images, buttons, headings, background theme) saved with every new capture. Text, photos and colours inside a block barely change the result. Older captures have no skeleton, so only the outline is compared for them.
+3. The result is `same`, `changed`, or `unclear`:
+   - **same**: the cached result is returned with a note that it was verified;
+   - **changed**: the model tells the user the cache is out of date and which sections differ, and asks whether to run a new analysis;
+   - **unclear**: the model also receives small before/after previews of the doubtful sections and judges the layout itself before asking.
+4. A new analysis runs only after the user agrees: `capture_page` with `force=true`. To keep an old result without a check, the model passes `skipFreshnessCheck=true`.
+
+The check result is stored next to the page (`freshness.json`). A passed check keeps the cache current for another 30 days, so other users get the answer at once. A failed check (for example, the site was down) is retried after a day.
+
+For a whole site, `discover_templates` reports how old the cache is and checks the homepage. When the homepage layout changed, the site was probably redesigned, and the model recommends `start_site_plan` with `reanalyseStale=true`: pages analysed more than 30 days ago are captured again instead of being taken from cache.
+
 ## Tools
 
 | Tool | What it does |
 | --- | --- |
-| `capture_page(url, force?)` | On a cache hit, returns the saved sections. Otherwise returns a screenshot in tiles of about 1000px (up to 12 tiles) plus instructions for the model. `force=true` captures again. |
+| `capture_page(url, force?, skipFreshnessCheck?)` | On a cache hit, returns the saved sections, after checking the live page if the analysis is older than 30 days. Otherwise returns a screenshot in tiles of about 1000px (up to 12 tiles) plus instructions for the model. `force=true` captures again. |
 | `save_sections(url, sections[], model?)` | Stores the model’s split: `caption`, `topPercent`, `bottomPercent`, `summary`, `layout`. Crops one image per section from the full screenshot and assigns stable ids. |
-| `get_analysis(url)` | Returns the stored split. |
+| `get_analysis(url)` | Returns the stored split with its age and the last freshness check. |
 | `get_section_image(url, index)` | Returns the image of one section. |
 | `list_analyses()` | Lists pages in the cache. |
 | `discover_pages(url)` | Finds site pages from the sitemap and homepage links. |
 | `discover_templates(url)` | Groups pages into templates by URL shape, without screenshots, and returns the scale summary with scope options and estimates. Call this first for a whole site. |
-| `start_site_plan(site, scope, batchSize?, top?, patterns?, urls?, replace?)` | Stores the scope the user approved and releases the first batch. |
+| `start_site_plan(site, scope, batchSize?, top?, patterns?, urls?, replace?, reanalyseStale?)` | Stores the scope the user approved and releases the first batch. `reanalyseStale=true` re-captures pages with an analysis older than 30 days. |
 | `continue_plan(site, batchSize?, skip?)` | Releases the next batch after the user agrees at a checkpoint. Can change the batch size or drop pages and templates. |
 | `stop_plan(site)` | Stops the plan early. Saved pages and the catalog stay in cache. |
 | `get_site_plan(site)` | Progress, site coverage, catalog size, new types in the last batch, what is left, and what to do next. Resumes a plan in a new chat. |
@@ -134,7 +150,8 @@ Inside a page folder:
 
 - `page.png` — the full screenshot, 1440px wide, up to 16000px tall
 - `tiles/tile-N.jpg` — the tiles sent to the model
-- `capture.json` — screenshot metadata
+- `capture.json` — screenshot metadata and the page skeleton used by the freshness check
+- `freshness.json` — the last freshness check: when, the result, and per-section similarity
 - `analysis.json` — the section split, which model made it, and when
 - `sections/section-N.png` — the cropped sections
 

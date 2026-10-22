@@ -1,4 +1,4 @@
-import { writeFile } from "node:fs/promises";
+import { mkdir, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { chromium, type Page } from "playwright";
@@ -21,6 +21,7 @@ import {
   normalizeUrl,
   writeCapture,
 } from "./cache";
+import { type PageSkeleton, SKELETON_SCRIPT } from "./skeleton";
 
 const VIEWPORT_WIDTH = 1440;
 const VIEWPORT_HEIGHT = 900;
@@ -218,11 +219,26 @@ function buildTiles(pageHeight: number): Array<{ topPx: number; bottomPx: number
   return tiles;
 }
 
-export async function capturePage(rawUrl: string): Promise<CaptureResult> {
-  const url = normalizeUrl(rawUrl);
-  const dir = await freshEntryDir(url);
-  analyzeLog("capture: старт", { url, dir });
+async function readSkeleton(page: Page): Promise<PageSkeleton | undefined> {
+  try {
+    const skeleton = (await page.evaluate(SKELETON_SCRIPT)) as PageSkeleton;
+    return skeleton && Array.isArray(skeleton.blocks) ? skeleton : undefined;
+  } catch (error) {
+    analyzeWarn("capture: каркас страницы не снят", error instanceof Error ? error.message : String(error));
+    return undefined;
+  }
+}
 
+type LivePage = {
+  pageUrl: string;
+  title: string;
+  pageHeight: number;
+  truncated: boolean;
+  skeleton?: PageSkeleton;
+};
+
+/** Открывает страницу, готовит её к съёмке и снимает склеенный скриншот в pagePath. */
+async function shootPage(url: string, pagePath: string, maxHeight: number): Promise<LivePage> {
   const browser = await chromium.launch({ headless: true });
   try {
     const context = await browser.newContext({
@@ -245,57 +261,82 @@ export async function capturePage(rawUrl: string): Promise<CaptureResult> {
     await hideStickyPageChrome(page);
     await delay(300);
 
+    const skeleton = await readSkeleton(page);
     const measured = await measurePageHeight(page);
     const truncated = measured > MAX_PAGE_HEIGHT;
-    const pageHeight = Math.min(measured, MAX_PAGE_HEIGHT);
+    const pageHeight = Math.min(measured, MAX_PAGE_HEIGHT, maxHeight);
     analyzeLog("capture: высота страницы", { measured, pageHeight, truncated });
 
-    const pageImage = "page.png";
-    const pagePath = path.join(dir, pageImage);
     await captureScrollFilm(page, pageHeight, pagePath);
-
-    const image = sharp(pagePath);
-    const info = await image.metadata();
-    const realHeight = info.height ?? pageHeight;
-    const realWidth = info.width ?? VIEWPORT_WIDTH;
-
-    const tiles: TileMeta[] = [];
-    for (const [index, tile] of buildTiles(realHeight).entries()) {
-      const file = `tiles/tile-${index}.jpg`;
-      await sharp(pagePath)
-        .extract({ left: 0, top: tile.topPx, width: realWidth, height: tile.bottomPx - tile.topPx })
-        .resize({ width: TILE_WIDTH })
-        .jpeg({ quality: TILE_JPEG_QUALITY })
-        .toFile(path.join(dir, "tiles", `tile-${index}.jpg`));
-      tiles.push({
-        index,
-        file,
-        topPx: tile.topPx,
-        bottomPx: tile.bottomPx,
-        topPercent: Math.round((tile.topPx / realHeight) * 1000) / 10,
-        bottomPercent: Math.round((tile.bottomPx / realHeight) * 1000) / 10,
-      });
-    }
-
-    const meta: CaptureMeta = {
-      schemaVersion: 1,
-      requestedUrl: url,
-      pageUrl,
-      title,
-      capturedAt: new Date().toISOString(),
-      viewportWidth: realWidth,
-      pageHeight: realHeight,
-      truncated,
-      pageImage,
-      tiles,
-    };
-    await writeFile(path.join(dir, "url.txt"), `${url}\n`, "utf8");
-    await writeCapture(url, meta);
-    analyzeLog("capture: готово", { tiles: tiles.length, pageHeight: realHeight });
-    return { meta, dir };
+    return { pageUrl, title, pageHeight, truncated, skeleton };
   } finally {
     await browser.close();
   }
+}
+
+export type ProbeResult = LivePage & { imagePath: string };
+
+/**
+ * Свежий снимок только верха страницы для проверки актуальности кэша.
+ * Пишет во временную папку и не трогает запись кэша.
+ */
+export async function probePage(rawUrl: string, outDir: string, maxHeight: number): Promise<ProbeResult> {
+  const url = normalizeUrl(rawUrl);
+  await mkdir(outDir, { recursive: true });
+  const imagePath = path.join(outDir, "probe.png");
+  analyzeLog("freshness: снимок для проверки", { url, maxHeight });
+  const live = await shootPage(url, imagePath, maxHeight);
+  return { ...live, imagePath };
+}
+
+export async function capturePage(rawUrl: string): Promise<CaptureResult> {
+  const url = normalizeUrl(rawUrl);
+  const dir = await freshEntryDir(url);
+  analyzeLog("capture: старт", { url, dir });
+
+  const pageImage = "page.png";
+  const pagePath = path.join(dir, pageImage);
+  const { pageUrl, title, pageHeight, truncated, skeleton } = await shootPage(url, pagePath, MAX_PAGE_HEIGHT);
+
+  const info = await sharp(pagePath).metadata();
+  const realHeight = info.height ?? pageHeight;
+  const realWidth = info.width ?? VIEWPORT_WIDTH;
+
+  const tiles: TileMeta[] = [];
+  for (const [index, tile] of buildTiles(realHeight).entries()) {
+    const file = `tiles/tile-${index}.jpg`;
+    await sharp(pagePath)
+      .extract({ left: 0, top: tile.topPx, width: realWidth, height: tile.bottomPx - tile.topPx })
+      .resize({ width: TILE_WIDTH })
+      .jpeg({ quality: TILE_JPEG_QUALITY })
+      .toFile(path.join(dir, "tiles", `tile-${index}.jpg`));
+    tiles.push({
+      index,
+      file,
+      topPx: tile.topPx,
+      bottomPx: tile.bottomPx,
+      topPercent: Math.round((tile.topPx / realHeight) * 1000) / 10,
+      bottomPercent: Math.round((tile.bottomPx / realHeight) * 1000) / 10,
+    });
+  }
+
+  const meta: CaptureMeta = {
+    schemaVersion: 1,
+    requestedUrl: url,
+    pageUrl,
+    title,
+    capturedAt: new Date().toISOString(),
+    viewportWidth: realWidth,
+    pageHeight: realHeight,
+    truncated,
+    pageImage,
+    tiles,
+    ...(skeleton ? { skeleton } : {}),
+  };
+  await writeFile(path.join(dir, "url.txt"), `${url}\n`, "utf8");
+  await writeCapture(url, meta);
+  analyzeLog("capture: готово", { tiles: tiles.length, pageHeight: realHeight, blocks: skeleton?.blocks.length ?? 0 });
+  return { meta, dir };
 }
 
 export type SectionInput = {

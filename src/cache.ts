@@ -2,6 +2,7 @@ import { mkdir } from "node:fs/promises";
 import path from "node:path";
 import { createHash } from "node:crypto";
 import { normalizePageUrl } from "./engine/urlUtils";
+import type { PageSkeleton } from "./skeleton";
 import {
   diskPath,
   joinKey,
@@ -33,6 +34,8 @@ export type CaptureMeta = {
   truncated: boolean;
   pageImage: string;
   tiles: TileMeta[];
+  /** Каркас страницы для проверки актуальности; у старых снимков его нет. */
+  skeleton?: PageSkeleton;
 };
 
 export type SavedSection = {

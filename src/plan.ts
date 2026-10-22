@@ -57,6 +57,8 @@ export type SitePlan = {
   currentBatch: string[];
   pagesSinceChatHint: number;
   adviseNewChat: boolean;
+  /** Разборы до этой даты считаются устаревшими и переснимаются (пользователь выбрал новый анализ). */
+  reanalyseBefore?: string;
 };
 
 const templatesKey = (site: string) => joinKey(site, "templates.json");
@@ -82,17 +84,36 @@ export async function writePlan(plan: SitePlan): Promise<void> {
   await writeCacheText(planKey(plan.site), JSON.stringify(plan, null, 2));
 }
 
-/** Какие из адресов уже разобраны в общем кэше. Один листинг сайта плюс чтение только найденных папок. */
-export async function analysedUrls(site: string, urls: string[]): Promise<Set<string>> {
+/**
+ * Какие из адресов уже разобраны в общем кэше. Один листинг сайта плюс чтение только найденных папок.
+ * reanalyseBefore: разборы старше этой даты не считаются, их нужно переснять.
+ */
+export async function analysedUrls(site: string, urls: string[], reanalyseBefore?: string): Promise<Set<string>> {
   const dirs = new Set(await listChildNames(site));
   const found = new Set<string>();
+  const cutoff = reanalyseBefore ? Date.parse(reanalyseBefore) : Number.NaN;
   for (const url of urls) {
     const dir = pageDirName(url);
     if (!dirs.has(dir)) continue;
-    const analysis = await readCacheJson<{ sectionCount?: number }>(joinKey(site, dir, "analysis.json"));
-    if (analysis) found.add(url);
+    const analysis = await readCacheJson<{ savedAt?: string }>(joinKey(site, dir, "analysis.json"));
+    if (!analysis) continue;
+    if (Number.isFinite(cutoff) && Date.parse(analysis.savedAt ?? "") < cutoff) continue;
+    found.add(url);
   }
   return found;
+}
+
+/** Самые старые разборы сайта среди адресов: для подсказки «кэш от такого-то числа». */
+export async function analysisDates(site: string, urls: string[]): Promise<Map<string, string>> {
+  const dirs = new Set(await listChildNames(site));
+  const dates = new Map<string, string>();
+  for (const url of urls) {
+    const dir = pageDirName(url);
+    if (!dirs.has(dir)) continue;
+    const analysis = await readCacheJson<{ savedAt?: string }>(joinKey(site, dir, "analysis.json"));
+    if (analysis?.savedAt) dates.set(url, analysis.savedAt);
+  }
+  return dates;
 }
 
 function range(low: number, high: number): string {
@@ -313,11 +334,14 @@ export function newPlan(input: {
   batchSize: number;
   sitePageCount: number | null;
   items: PlanItem[];
+  reanalyseBefore?: string;
 }): SitePlan {
   const now = new Date().toISOString();
+  const { reanalyseBefore, ...rest } = input;
   return {
     schemaVersion: 1,
-    ...input,
+    ...rest,
+    ...(reanalyseBefore ? { reanalyseBefore } : {}),
     createdAt: now,
     updatedAt: now,
     status: "active",

@@ -30,6 +30,16 @@ import {
 import { discoverPages } from "./engine/discoverPages";
 import { analyzeLog } from "./engine/logger";
 import {
+  type SectionCheck,
+  STALE_DAYS,
+  ageDays,
+  checkFreshness,
+  freshnessStatus,
+  needsCheck,
+  readFreshness,
+  standingRecord,
+} from "./freshness";
+import {
   DEFAULT_BATCH_SIZE,
   DEFAULT_TOP,
   MAX_BATCH_SIZE,
@@ -38,6 +48,7 @@ import {
   type Scope,
   type SitePlan,
   analysedUrls,
+  analysisDates,
   batchRemaining,
   itemsFromTemplates,
   itemsFromUrls,
@@ -109,6 +120,95 @@ const CATALOG_RULES =
   "A different structure (other grid, other element set, carousel vs static grid) is a different type. " +
   "The site header and footer are one type each with kind header/footer even if menus differ slightly.";
 
+function sectionList(checks: SectionCheck[], verdict: SectionCheck["verdict"]): string {
+  return checks
+    .filter((check) => check.verdict === verdict)
+    .map((check) => `${check.caption} (${check.similarity === null ? "n/a" : Math.round(check.similarity * 100) + "%"})`)
+    .join(", ");
+}
+
+type CacheFreshness = { content: ToolContent[]; changed: boolean };
+
+/**
+ * Возраст кэша и, если разбор старше порога, сравнение с живой страницей.
+ * Решение о новом анализе остаётся за пользователем: он стоит времени и токенов.
+ */
+async function freshnessForCache(url: string, analysis: Analysis, skip: boolean): Promise<CacheFreshness> {
+  const age = ageDays(analysis.savedAt);
+  const record = await readFreshness(url);
+  const standing = standingRecord(analysis, record);
+  if (age < STALE_DAYS) return { content: [], changed: false };
+  if (skip) {
+    return {
+      content: [{ type: "text", text: `The analysis is ${age} days old; returned without a check because the user chose to keep it.` }],
+      changed: false,
+    };
+  }
+
+  let checked: Awaited<ReturnType<typeof checkFreshness>> = null;
+  if (needsCheck(analysis, record)) {
+    checked = await checkFreshness(url);
+  }
+  const current = checked?.record ?? standing;
+  if (!current) return { content: [], changed: false };
+
+  const when = checked ? "just now" : `on ${current.checkedAt.slice(0, 10)}`;
+  const newAnalysis =
+    "A new analysis takes about a minute of capture and puts 6–12 screenshots into the chat. " +
+    "Ask the user whether to run it (capture_page with force=true) or keep the cached result (capture_page with skipFreshnessCheck=true). Do not decide for them.";
+  const content: ToolContent[] = [];
+
+  if (current.verdict === "same") {
+    content.push({
+      type: "text",
+      text:
+        `Freshness: the analysis is ${age} days old. The live page was checked ${when}: ` +
+        `the first ${current.sections.length} sections have the same layout. The cached result is still current; tell the user it was verified.`,
+    });
+    return { content, changed: false };
+  }
+  if (current.verdict === "failed") {
+    content.push({
+      type: "text",
+      text:
+        `Freshness: the analysis is ${age} days old, and the live page could not be checked (${current.error ?? "unknown error"}). ` +
+        "Tell the user the cached result may be out of date and offer a new analysis.",
+    });
+    return { content, changed: false };
+  }
+  if (current.verdict === "changed") {
+    content.push({
+      type: "text",
+      text:
+        `Freshness: the analysis is ${age} days old, and the layout of the live page changed (checked ${when}). ` +
+        `Changed sections: ${sectionList(current.sections, "changed") || "none"}. ` +
+        (sectionList(current.sections, "unclear") ? `Unclear: ${sectionList(current.sections, "unclear")}. ` : "") +
+        "Tell the user the cached split is probably out of date and which sections differ. " +
+        newAnalysis,
+    });
+  } else {
+    content.push({
+      type: "text",
+      text:
+        `Freshness: the analysis is ${age} days old, and the check ${when} was not conclusive. ` +
+        `Unclear sections: ${sectionList(current.sections, "unclear") || "none"}. ` +
+        (checked?.previews.length
+          ? "Compare each before/after pair below by layout only (grid, columns, element order), ignoring text, photos and colours. "
+          : "") +
+        "Tell the user whether the layout looks changed. If it does, " +
+        newAnalysis,
+    });
+  }
+
+  for (const pair of checked?.previews ?? []) {
+    content.push({ type: "text", text: `Before (cache): ${pair.caption}` });
+    content.push({ type: "image", data: pair.before, mimeType: "image/jpeg" });
+    content.push({ type: "text", text: `Now (live page): ${pair.caption}` });
+    content.push({ type: "image", data: pair.after, mimeType: "image/jpeg" });
+  }
+  return { content, changed: true };
+}
+
 function cachedAnalysisMessage(analysis: Analysis): string {
   const savedBy = analysis.model ? ` by model ${analysis.model}` : "";
   return (
@@ -135,8 +235,13 @@ const SITE_FLOW =
   "When the checkpoint says adviseNewChat, suggest moving to a new chat: the plan is stored in the shared cache and a new chat resumes it with get_site_plan. " +
   "When lowYield is true, say that the last batches added almost no new section types and suggest stopping. ";
 
+const FRESHNESS_FLOW =
+  `Cache age: an analysis older than ${STALE_DAYS} days is checked against the live page before it is returned. ` +
+  "capture_page and discover_templates report the result. When the layout changed or the check is unclear, tell the user how old the cache is " +
+  "and which sections differ, and ask whether to run a new analysis or keep the cached one. Never re-analyse without their answer. ";
+
 const server = new McpServer(
-  { name: "section-decompose", version: "2.2.0" },
+  { name: "section-decompose", version: "2.3.0" },
   {
     instructions:
       "Break a web page into unique visual sections for a human developer to estimate later. " +
@@ -145,6 +250,7 @@ const server = new McpServer(
       "One page: call capture_page(url). If it returns a cached analysis, present it and say it is from cache. " +
       "Otherwise it returns page tiles as images: analyse them yourself, then call save_sections to store the result. " +
       SITE_FLOW +
+      FRESHNESS_FLOW +
       "Use get_analysis to read a stored result, get_section_image to show one section, list_analyses to see the cache. " +
       "The time and token figures are estimates of this analysis run only. " +
       "Never estimate the cost, hours, or complexity of building the site.",
@@ -305,10 +411,9 @@ server.registerTool(
       const requested = normalizeUrl(url);
       const report = await discoverTemplates(url);
       const site = await saveTemplates(report);
-      const cached = await analysedUrls(site, [
-        requested,
-        ...report.templates.map((template) => normalizeUrl(template.exampleUrl)),
-      ]);
+      const exampleUrls = [requested, ...report.templates.map((template) => normalizeUrl(template.exampleUrl))];
+      const cached = await analysedUrls(site, exampleUrls);
+      const cacheAge = await siteCacheAge(site, exampleUrls, normalizeUrl(report.siteUrl));
       const summary = scaleSummary(report, requested, cached);
       const existing = await readPlan(site);
       const activePlan =
@@ -328,6 +433,7 @@ server.registerTool(
         scale: summary,
         templates: shown,
         templatesOmitted: Math.max(0, report.templates.length - shown.length),
+        ...(cacheAge ? { cacheAge } : {}),
         ...(activePlan ? { existingPlan: activePlan } : {}),
       };
 
@@ -336,7 +442,7 @@ server.registerTool(
         if (choice) {
           const plan = await createPlan(site, report.siteUrl, report.pageCount, choice, requested);
           const snapshot = await catalogSnapshot(site);
-          const first = releaseNextBatch(plan, await analysedUrls(site, pendingUrls(plan)), snapshot.typeCount ?? 0);
+          const first = releaseNextBatch(plan, await reusable(plan, site), snapshot.typeCount ?? 0);
           await writePlan(plan);
           return jsonResult({
             ...payload,
@@ -351,13 +457,16 @@ server.registerTool(
         }
       }
 
+      const staleNote = cacheAge?.note ? ` ${cacheAge.note}` : "";
       const next = activePlan
-        ? "A plan for this site already exists. Show its progress and ask whether to continue it (continue_plan) or replace it with a new scope (start_site_plan with replace=true)."
-        : summary.large
+        ? "A plan for this site already exists. Show its progress and ask whether to continue it (continue_plan) or replace it with a new scope (start_site_plan with replace=true)." +
+          staleNote
+        : (summary.large
           ? "This is a large site. Show the user the scale and every option in scale.options with its coverage, capture time and token estimate, " +
             "warn about options marked with warning, name the recommended option with recommendedReason, and offer to pick templates from the list. " +
             `Ask which scope and how many pages per batch (default ${DEFAULT_BATCH_SIZE}). Then call start_site_plan. Do not call capture_page before that.`
-          : "This site is small. Show the templates and the estimate, recommend analysing every template, and ask the user to confirm or pick fewer. Then call start_site_plan.";
+          : "This site is small. Show the templates and the estimate, recommend analysing every template, and ask the user to confirm or pick fewer. Then call start_site_plan.") +
+          staleNote;
       return jsonResult({ ...payload, next });
     } catch (error) {
       return textResult(`discover_templates failed: ${errorMessage(error)}`, true);
@@ -365,11 +474,70 @@ server.registerTool(
   },
 );
 
+/**
+ * Возраст кэша сайта и проверка главной: если главная поменялась, скорее всего был редизайн,
+ * и старые разборы других шаблонов тоже устарели.
+ */
+async function siteCacheAge(site: string, urls: string[], homeUrl: string) {
+  const dates = await analysisDates(site, urls);
+  if (dates.size === 0) return null;
+  const sorted = [...dates.values()].sort();
+  const oldest = sorted[0];
+  const staleUrls = [...dates.entries()].filter(([, savedAt]) => ageDays(savedAt) >= STALE_DAYS).map(([page]) => page);
+  let home = null as null | {
+    analysedAt: string;
+    ageDays: number;
+    verdict: string;
+    checkedAt: string | null;
+    changedSections: string[];
+  };
+  const homeAnalysis = await readAnalysis(homeUrl);
+  if (homeAnalysis) {
+    const record = await readFreshness(homeUrl);
+    let standing = standingRecord(homeAnalysis, record);
+    if (needsCheck(homeAnalysis, record)) standing = (await checkFreshness(homeUrl))?.record ?? standing;
+    home = {
+      analysedAt: homeAnalysis.savedAt,
+      ageDays: ageDays(homeAnalysis.savedAt),
+      verdict: standing?.verdict ?? (ageDays(homeAnalysis.savedAt) >= STALE_DAYS ? "not checked" : "fresh"),
+      checkedAt: standing?.checkedAt ?? null,
+      changedSections: standing?.sections.filter((check) => check.verdict !== "same").map((check) => check.caption) ?? [],
+    };
+  }
+
+  let note = "";
+  if (staleUrls.length > 0) {
+    note =
+      `The cache of this site is old: ${staleUrls.length} of the cached pages were analysed more than ${STALE_DAYS} days ago ` +
+      `(oldest on ${oldest.slice(0, 10)}). `;
+    if (home?.verdict === "changed") {
+      note +=
+        `The homepage layout changed (${home.changedSections.join(", ") || "several sections"}), so the site was probably redesigned. ` +
+        "Tell the user and recommend a fresh analysis: start_site_plan with reanalyseStale=true re-captures the old pages instead of reusing them. " +
+        "Let the user decide.";
+    } else if (home?.verdict === "same") {
+      note += "The homepage layout was checked and is unchanged, so reusing the cache is reasonable. Mention it to the user.";
+    } else {
+      note +=
+        "The homepage could not be confirmed as unchanged. Mention the age and offer reanalyseStale=true as an option.";
+    }
+  }
+  return {
+    cachedPages: dates.size,
+    oldestAnalysis: oldest,
+    newestAnalysis: sorted[sorted.length - 1],
+    staleAfterDays: STALE_DAYS,
+    stalePages: staleUrls.length,
+    homepage: home,
+    note,
+  };
+}
+
 async function createPlan(
   site: string,
   siteUrl: string,
   sitePageCount: number | null,
-  choice: ScopeChoice & { urls?: string[] },
+  choice: ScopeChoice & { urls?: string[]; reanalyseStale?: boolean },
   requestedUrl?: string,
 ): Promise<SitePlan> {
   const batchSize = Math.min(MAX_BATCH_SIZE, Math.max(1, Math.round(choice.batchSize ?? DEFAULT_BATCH_SIZE)));
@@ -406,7 +574,15 @@ async function createPlan(
     batchSize,
     sitePageCount: sitePageCount ?? stored?.pageCount ?? null,
     items,
+    ...(choice.reanalyseStale
+      ? { reanalyseBefore: new Date(Date.now() - STALE_DAYS * 86_400_000).toISOString() }
+      : {}),
   });
+}
+
+/** Страницы из кэша, которые план засчитает готовыми: устаревшие не считаются при reanalyseStale. */
+function reusable(plan: SitePlan, site: string): Promise<Set<string>> {
+  return analysedUrls(site, pendingUrls(plan), plan.reanalyseBefore);
 }
 
 server.registerTool(
@@ -432,10 +608,14 @@ server.registerTool(
       patterns: z.array(z.string()).max(500).optional().describe("For scope patterns: template patterns exactly as listed"),
       urls: z.array(z.string()).max(500).optional().describe("For scope urls: page URLs"),
       replace: z.boolean().optional().describe("Replace an unfinished plan of this site"),
+      reanalyseStale: z
+        .boolean()
+        .optional()
+        .describe(`Re-capture pages whose cached analysis is older than ${STALE_DAYS} days instead of reusing it. Only when the user chose a fresh analysis`),
     },
     annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
   },
-  async ({ site, scope, batchSize, top, patterns, urls, replace }) => {
+  async ({ site, scope, batchSize, top, patterns, urls, replace, reanalyseStale }) => {
     try {
       const siteKey = siteKeyFromInput(site);
       const existing = await readPlan(siteKey);
@@ -447,9 +627,16 @@ server.registerTool(
       }
       const stored = await readTemplates(siteKey);
       const siteUrl = stored?.siteUrl ?? `https://${siteKey}/`;
-      const plan = await createPlan(siteKey, siteUrl, stored?.pageCount ?? null, { scope, batchSize, top, patterns, urls });
+      const plan = await createPlan(siteKey, siteUrl, stored?.pageCount ?? null, {
+        scope,
+        batchSize,
+        top,
+        patterns,
+        urls,
+        reanalyseStale,
+      });
       const snapshot = await catalogSnapshot(siteKey);
-      releaseNextBatch(plan, await analysedUrls(siteKey, pendingUrls(plan)), snapshot.typeCount ?? 0);
+      releaseNextBatch(plan, await reusable(plan, siteKey), snapshot.typeCount ?? 0);
       await writePlan(plan);
       return planResult(plan, { planCreated: true, totalPages: plan.items.length });
     } catch (error) {
@@ -492,7 +679,7 @@ server.registerTool(
         }
       }
       const snapshot = await catalogSnapshot(siteKey);
-      const next = releaseNextBatch(plan, await analysedUrls(siteKey, pendingUrls(plan)), snapshot.typeCount ?? 0);
+      const next = releaseNextBatch(plan, await reusable(plan, siteKey), snapshot.typeCount ?? 0);
       await writePlan(plan);
       return planResult(plan, next.length === 0 ? { finished: true } : {});
     } catch (error) {
@@ -632,17 +819,23 @@ server.registerTool(
     description:
       "Return a cached section analysis of the page if any user already made one; otherwise take a full-page screenshot with Playwright " +
       "and return it as image tiles for the chat model to split into unique sections. " +
-      "Takes 20-60 seconds on a cache miss. Follow the returned instructions and finish with save_sections.",
+      `A cached analysis older than ${STALE_DAYS} days is checked first: the server captures the top of the live page and compares ` +
+      "the first sections with the cache, then says whether the layout changed. " +
+      "Takes 20-60 seconds on a cache miss or a check. Follow the returned instructions and finish with save_sections.",
     inputSchema: {
       url: z.string().min(1).describe("Page URL, including https://"),
       force: z
         .boolean()
         .optional()
-        .describe("Ignore cached analysis and screenshot, capture the page again"),
+        .describe("Ignore cached analysis and screenshot, capture the page again. Use only after the user agreed to a new analysis"),
+      skipFreshnessCheck: z
+        .boolean()
+        .optional()
+        .describe("Return an old cached analysis without checking the live page, when the user chose to keep it"),
     },
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
   },
-  async ({ url, force }) => {
+  async ({ url, force, skipFreshnessCheck }) => {
     let normalized: string;
     try {
       normalized = normalizeUrl(url);
@@ -652,15 +845,22 @@ server.registerTool(
 
     if (!force) {
       const cached = await readAnalysis(normalized);
-      if (cached) {
-        const progress = await recordPlanProgress(normalized, { cached: true, sectionCount: cached.sectionCount });
-        return {
-          content: [
-            { type: "text", text: cachedAnalysisMessage(cached) },
-            { type: "text", text: JSON.stringify(cached, null, 2) },
-            ...(progress ? [{ type: "text" as const, text: JSON.stringify(progress, null, 2) }] : []),
-          ],
-        };
+      const plan = cached ? await readPlan(siteDirName(normalized)) : null;
+      const planWantsFresh =
+        cached && plan?.reanalyseBefore && Date.parse(cached.savedAt) < Date.parse(plan.reanalyseBefore);
+      if (cached && !planWantsFresh) {
+        const freshness = await freshnessForCache(normalized, cached, skipFreshnessCheck === true);
+        const content: ToolContent[] = [
+          { type: "text", text: cachedAnalysisMessage(cached) },
+          ...freshness.content,
+          { type: "text", text: JSON.stringify(cached, null, 2) },
+        ];
+        // Устаревший разбор не засчитываем в план, пока пользователь не решит, оставить его или переснять.
+        if (!freshness.changed) {
+          const progress = await recordPlanProgress(normalized, { cached: true, sectionCount: cached.sectionCount });
+          if (progress) content.push({ type: "text", text: JSON.stringify(progress, null, 2) });
+        }
+        return { content };
       }
     }
 
@@ -799,7 +999,11 @@ server.registerTool(
       const normalized = normalizeUrl(url);
       const analysis = await readAnalysis(normalized);
       if (!analysis) return textResult(`no analysis for ${normalized}; call capture_page`, true);
-      return jsonResult({ ...analysis, cacheDir: cacheUri(entryObjectKey(normalized)) });
+      return jsonResult({
+        ...analysis,
+        cacheDir: cacheUri(entryObjectKey(normalized)),
+        freshness: await freshnessStatus(normalized),
+      });
     } catch (error) {
       return textResult(errorMessage(error), true);
     }
