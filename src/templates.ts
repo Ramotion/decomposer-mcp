@@ -81,7 +81,7 @@ type Group = {
 /**
  * Страницы одного сайта → шаблоны по форме пути.
  * Верхний уровень остаётся как есть (/about и /contact — разные шаблоны).
- * Два и больше соседних адреса глубже (/work/firefox, /work/turo) схлопываются в /work/:slug.
+ * Два и больше соседних адреса глубже (/work/alpha, /work/beta) схлопываются в /work/:slug.
  * Одинаковая форма глубже (/blog/news/a, /blog/tech/b) схлопывается в /blog/:slug/:slug.
  */
 export function groupPageTemplates(urls: string[]): PageTemplate[] {

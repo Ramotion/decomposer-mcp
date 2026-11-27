@@ -1,4 +1,5 @@
 import "./stdio";
+import { ENV_FILE, loadEnvFile, writeEnvFile } from "./env";
 
 import { readFile, stat } from "node:fs/promises";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
@@ -64,8 +65,24 @@ import {
   templatesForScope,
   writePlan,
 } from "./plan";
-import { assertCacheConfig, cacheUri, describeCache, joinKey, materialize, publishFile } from "./store";
+import { modelAdviceShort, modelNotice, recommendedModels } from "./models";
+import {
+  PROVIDERS,
+  S3_REQUIRED,
+  StorageNotReadyError,
+  cacheUri,
+  checkStorageAccess,
+  describeCache,
+  joinKey,
+  localCacheRoot,
+  materialize,
+  publishFile,
+  storageSettingSource,
+  storageState,
+} from "./store";
 import { discoverTemplates } from "./templates";
+
+const VERSION = "3.0.0";
 
 const MAX_IMAGE_BYTES = 4_000_000;
 const MAX_SECTIONS = 60;
@@ -98,16 +115,11 @@ async function imageContent(key: string, mimeType: string): Promise<ToolContent>
   return { type: "image", data: data.toString("base64"), mimeType };
 }
 
-const MODEL_ADVICE =
-  "Section analysis is done by the chat model, not by this server. " +
-  "For the best split into unique sections use the newest image-capable model available in the chat " +
-  "(latest Claude, GPT, or Gemini generation); older or text-only models miss visual boundaries.";
-
 const ANALYSIS_GUIDE =
   "How to analyse the tiles: read them top to bottom as one continuous page. " +
   "Identify visually distinct sections (hero, feature grid, testimonials, pricing, FAQ, footer, ...). " +
   "Merge repeated instances of the same layout into one section and mention the repeat count in summary. " +
-  "For each section give caption (short developer-facing name of the layout, not of the content: 'Hero: full-bleed photo + H1', not 'Auto Franchise hero'), " +
+  "For each section give caption (short developer-facing name of the layout, not of the content: 'Hero: full-bleed photo + H1', not 'Acme Corp hero'), " +
   "topPercent and bottomPercent of the whole page height, a one-sentence summary, " +
   "and layout: markup only (grid, columns, element order, background type, buttons, interactive parts) with no copy text and no description of what photos show. " +
   "Two sections with the same layout must get the same layout text even if their text and images differ. " +
@@ -218,8 +230,14 @@ function cachedAnalysisMessage(analysis: Analysis): string {
   );
 }
 
-assertCacheConfig();
 analyzeLog("cache", describeCache());
+
+const STORAGE_FLOW =
+  "Storage: before the first capture the user must choose where the data is kept. " +
+  "If a tool answers that storage is not configured, ask the user in their language: keep it locally (a folder on this computer, only this user sees it) " +
+  "or in an S3-compatible storage (AWS S3, DigitalOcean Spaces, Cloudflare R2, MinIO, Backblaze B2 or another; a team shares one cache). " +
+  "Then call set_storage. For S3 the server writes empty variables to the .env file and returns which ones to fill and where; " +
+  "tell the user to fill them in that file themselves and never to paste keys into the chat. Then call get_storage to verify access. ";
 
 const SITE_FLOW =
   "Whole site or several pages: call discover_templates first, even if the user said 'the whole site'. " +
@@ -241,12 +259,14 @@ const FRESHNESS_FLOW =
   "and which sections differ, and ask whether to run a new analysis or keep the cached one. Never re-analyse without their answer. ";
 
 const server = new McpServer(
-  { name: "section-decompose", version: "2.3.0" },
+  { name: "section-decompose", version: VERSION },
   {
     instructions:
       "Break a web page into unique visual sections for a human developer to estimate later. " +
       "This server only captures screenshots with Playwright and keeps a shared cache; it does not call any model. " +
-      MODEL_ADVICE + " " +
+      modelAdviceShort() + " " +
+      "At the start of the work tell the user once which models are recommended and that other models are likely to give a poor result. " +
+      STORAGE_FLOW +
       "One page: call capture_page(url). If it returns a cached analysis, present it and say it is from cache. " +
       "Otherwise it returns page tiles as images: analyse them yourself, then call save_sections to store the result. " +
       SITE_FLOW +
@@ -256,6 +276,189 @@ const server = new McpServer(
       "Never estimate the cost, hours, or complexity of building the site.",
   },
 );
+
+/** Инструменты, которым хранилище не нужно: настройка хранилища и поиск страниц без съёмки. */
+const STORAGE_FREE_TOOLS = new Set(["set_storage", "get_storage", "discover_pages"]);
+
+/** Предупреждение о модели уходит один раз за запуск сервера, то есть за сессию клиента. */
+let modelNoticeShown = false;
+
+function withModelNotice(result: ToolResult): ToolResult {
+  if (modelNoticeShown) return result;
+  modelNoticeShown = true;
+  return { ...result, content: [{ type: "text", text: modelNotice() }, ...result.content] };
+}
+
+type ToolHandler = (...args: unknown[]) => Promise<ToolResult>;
+
+/**
+ * Каждый инструмент: перечитать `.env` (правки применяются без перезапуска),
+ * проверить, что хранилище выбрано и заполнено, и один раз показать совет по модели.
+ */
+function guardTool(name: string, handler: ToolHandler): ToolHandler {
+  return async (...args) => {
+    loadEnvFile();
+    if (!STORAGE_FREE_TOOLS.has(name)) {
+      const blocked = await storageGate();
+      if (blocked) return withModelNotice(blocked);
+    }
+    try {
+      return withModelNotice(await handler(...args));
+    } catch (error) {
+      if (error instanceof StorageNotReadyError) return withModelNotice(storageGuide());
+      throw error;
+    }
+  };
+}
+
+const registerTool = server.registerTool.bind(server);
+server.registerTool = ((name: string, config: unknown, handler: ToolHandler) =>
+  (registerTool as (...args: unknown[]) => unknown)(name, config, guardTool(name, handler))) as typeof server.registerTool;
+
+type ProviderKey = keyof typeof PROVIDERS;
+const PROVIDER_KEYS = Object.keys(PROVIDERS) as [ProviderKey, ...ProviderKey[]];
+
+function providerTable(only?: ProviderKey): string {
+  const keys = only ? [only] : PROVIDER_KEYS;
+  return keys
+    .map((key) => {
+      const p = PROVIDERS[key];
+      return (
+        `- ${p.label}: SECTION_S3_ENDPOINT=${p.endpoint}, SECTION_S3_REGION=${p.region}` +
+        `${p.forcePathStyle ? ", SECTION_S3_FORCE_PATH_STYLE=true" : ""}. ${p.note}`
+      );
+    })
+    .join("\n");
+}
+
+/** Что сказать пользователю, если хранилище не выбрано или заполнено не до конца. */
+function storageGuide(): ToolResult {
+  const state = storageState();
+  if (state.status === "unset") {
+    return textResult(
+      "STORAGE NOT CONFIGURED. Nothing was captured. Ask the user in their language where to keep the analysis data:\n" +
+        `1. Locally: a folder on this computer (${localCacheRoot()}). Works at once, only this user sees the cache.\n` +
+        "2. In an S3-compatible storage: AWS S3, DigitalOcean Spaces, Cloudflare R2, MinIO, Backblaze B2 or another. " +
+        "A team that uses the same bucket shares one cache, so a page analysed once is reused by everyone. Needs a bucket and an access key.\n" +
+        "When the user answers, call set_storage with mode local or s3 (and provider for s3), then repeat the original request.",
+      true,
+    );
+  }
+  if (state.status === "invalid") {
+    const source = storageSettingSource();
+    return textResult(
+      `STORAGE MISCONFIGURED (SECTION_STORAGE=${state.mode}, set in ${source}). Nothing was captured.\n` +
+        `Problems: ${state.problems.join("; ")}.\n` +
+        `Tell the user to open ${ENV_FILE} and fill these variables themselves: ${state.missing.join(", ") || "see the problems above"}. ` +
+        "They must not paste keys into the chat. The file is re-read on every call, so no restart is needed, " +
+        "unless the same variables are set in the env block of mcp.json: those override .env and need an MCP restart.\n" +
+        "Values by provider:\n" +
+        providerTable() +
+        "\nAfter the user says the file is filled, call get_storage to check access. " +
+        "If the user prefers to keep the data locally for now, call set_storage with mode local.",
+      true,
+    );
+  }
+  return textResult("Storage is ready.");
+}
+
+/** Пусто — можно работать. Иначе — ответ с инструкцией. Если клиент умеет формы, спрашивает пользователя сам. */
+async function storageGate(): Promise<ToolResult | null> {
+  const state = storageState();
+  if (state.status === "ready") return null;
+  if (state.status === "unset") {
+    const choice = await askStorage();
+    if (choice) {
+      const applied = applyStorage(choice.mode, choice.provider);
+      if (storageState().status === "ready") return null;
+      return applied;
+    }
+  }
+  return storageGuide();
+}
+
+async function askStorage(): Promise<{ mode: "local" | "s3"; provider?: ProviderKey } | null> {
+  const caps = server.server.getClientCapabilities();
+  if (!caps?.elicitation || (caps.elicitation as { form?: unknown }).form === undefined) return null;
+  try {
+    const result = await server.server.elicitInput(
+      {
+        mode: "form",
+        message:
+          "Where should section-decompose keep screenshots and analyses?\n" +
+          `• Locally: ${localCacheRoot()}, only on this computer.\n` +
+          "• S3-compatible storage: a shared cache for the team. You will fill the bucket and keys in the .env file yourself.",
+        requestedSchema: {
+          type: "object",
+          properties: {
+            mode: {
+              type: "string",
+              title: "Storage",
+              oneOf: [
+                { const: "local", title: "Locally on this computer" },
+                { const: "s3", title: "S3-compatible storage" },
+              ],
+              default: "local",
+            },
+            provider: {
+              type: "string",
+              title: "Provider (for S3 only)",
+              oneOf: PROVIDER_KEYS.map((key) => ({ const: key, title: PROVIDERS[key].label })),
+            },
+          },
+          required: ["mode"],
+        },
+      },
+      { timeout: 10 * 60_000 },
+    );
+    if (result.action !== "accept" || !result.content) return null;
+    const mode = String(result.content.mode ?? "");
+    const provider = String(result.content.provider ?? "") as ProviderKey;
+    if (mode !== "local" && mode !== "s3") return null;
+    return { mode, ...(PROVIDERS[provider] ? { provider } : {}) };
+  } catch (error) {
+    analyzeLog("elicitation недоступна", errorMessage(error));
+    return null;
+  }
+}
+
+/** Записывает выбор пользователя в `.env`. Ключи сюда не попадают: их пользователь вписывает сам. */
+function applyStorage(mode: "local" | "s3", provider?: ProviderKey, cacheDir?: string): ToolResult {
+  const overridden = storageSettingSource() !== ENV_FILE && storageSettingSource() !== "nowhere";
+  if (mode === "local") {
+    writeEnvFile({ SECTION_STORAGE: "local", ...(cacheDir ? { SECTION_CACHE_DIR: cacheDir } : {}) });
+  } else {
+    const hint = provider ? PROVIDERS[provider] : null;
+    const template: Record<string, string> = { SECTION_STORAGE: "s3" };
+    writeEnvFile(template);
+    const blanks: Record<string, string> = {};
+    for (const name of S3_REQUIRED) blanks[name] = "";
+    if (hint && !hint.region.includes("<")) blanks.SECTION_S3_REGION = hint.region;
+    if (hint && !hint.endpoint.includes("<")) blanks.SECTION_S3_ENDPOINT = hint.endpoint;
+    blanks.SECTION_S3_FORCE_PATH_STYLE = hint?.forcePathStyle ? "true" : "false";
+    writeEnvFile(blanks, true);
+  }
+  const state = storageState();
+  const note = overridden
+    ? ` Note: SECTION_STORAGE is also set in the env block of mcp.json, which overrides .env. Remove it there and restart the MCP server.`
+    : "";
+  if (state.status === "ready") {
+    return textResult(`Storage set to ${describeCache()} (saved in ${ENV_FILE}).${note}`);
+  }
+  if (state.status === "invalid") {
+    return textResult(
+      `Storage mode s3 is saved in ${ENV_FILE}, but the connection is not filled in yet. Nothing was captured.\n` +
+        `Tell the user to open ${ENV_FILE} and fill: ${state.missing.join(", ")}. ` +
+        "Keys must be typed into the file, never into the chat. No restart is needed: the file is re-read on every call.\n" +
+        `Values for ${provider ? PROVIDERS[provider].label : "each provider"}:\n` +
+        providerTable(provider) +
+        "\nThe key needs permission to read, write and list objects in the bucket. " +
+        `When the user is done, call get_storage to verify access, then repeat the original request.${note}`,
+      true,
+    );
+  }
+  return storageGuide();
+}
 
 /** Сколько новых съёмок без плана допускается на сайт за один запуск сервера. */
 const UNPLANNED_CAPTURE_LIMIT = 3;
@@ -368,6 +571,68 @@ async function askScope(summary: ReturnType<typeof scaleSummary>, site: string):
 }
 
 server.registerTool(
+  "set_storage",
+  {
+    title: "Set storage",
+    description:
+      "Choose where screenshots and analyses are kept, after asking the user. " +
+      "mode local: a folder on this computer, ready at once. " +
+      "mode s3: an S3-compatible bucket (AWS S3, DigitalOcean Spaces, Cloudflare R2, MinIO, Backblaze B2, other). " +
+      "The choice is saved to the .env file of the server; for s3 the server adds empty connection variables there and returns what the user must fill. " +
+      "Never pass or ask for access keys in the chat: the user types them into .env.",
+    inputSchema: {
+      mode: z.enum(["local", "s3"]).describe("What the user chose"),
+      provider: z.enum(PROVIDER_KEYS).optional().describe("For s3: the storage provider, to prefill endpoint and region hints"),
+      cacheDir: z
+        .string()
+        .max(500)
+        .optional()
+        .describe("For local: another folder for the cache, if the user asked for one. Relative paths are resolved from the project root"),
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+  },
+  async ({ mode, provider, cacheDir }) => {
+    try {
+      return applyStorage(mode, provider, cacheDir?.trim() || undefined);
+    } catch (error) {
+      return textResult(`set_storage failed: ${errorMessage(error)}`, true);
+    }
+  },
+);
+
+server.registerTool(
+  "get_storage",
+  {
+    title: "Get storage",
+    description:
+      "Show where the data is kept now (local folder or S3 bucket), which settings are missing, and check access to the storage. " +
+      "Call it after the user filled the .env file. Never shows the keys.",
+    inputSchema: {},
+    annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: true },
+  },
+  async () => {
+    const state = storageState();
+    if (state.status !== "ready") return storageGuide();
+    const access = await checkStorageAccess();
+    const base = {
+      mode: state.mode,
+      location: describeCache(),
+      envFile: ENV_FILE,
+      modeSetIn: storageSettingSource(),
+      recommendedModels: recommendedModels(),
+    };
+    if (!access.ok) {
+      return textResult(
+        JSON.stringify({ ...base, access: "failed", error: access.error }, null, 2) +
+          `\nTell the user what is wrong and which variables to fix in ${ENV_FILE}. Do not ask for the keys in the chat.`,
+        true,
+      );
+    }
+    return jsonResult({ ...base, access: "ok", next: "Storage works. Repeat the user's original request." });
+  },
+);
+
+server.registerTool(
   "discover_pages",
   {
     title: "Discover pages",
@@ -399,7 +664,7 @@ server.registerTool(
     description:
       "Group a site's pages into layout templates by URL shape, without screenshots, and return a scale summary: " +
       "page and template counts, site coverage, cached pages, capture time, images and a rough token estimate for each scope option, " +
-      "plus a recommended option. Many pages like /work/firefox and /work/turo become one template /work/:slug. " +
+      "plus a recommended option. Many pages like /work/alpha and /work/beta become one template /work/:slug. " +
       "Call this first whenever the user asks for a whole site or several pages. Do not capture pages before the user picks a scope.",
     inputSchema: {
       url: z.string().min(1).describe("Any page URL of the site, including https://"),
@@ -879,7 +1144,7 @@ server.registerTool(
             `full height ${meta.pageHeight}px at ${meta.viewportWidth}px width` +
             `${meta.truncated ? ", page was longer and got cut at the height limit" : ""}. ` +
             `${meta.tiles.length} tiles follow, each labelled with its share of the page height. ` +
-            MODEL_ADVICE + " " + ANALYSIS_GUIDE,
+            modelAdviceShort() + " " + ANALYSIS_GUIDE,
         },
       ];
       for (const tile of meta.tiles) {
@@ -1075,7 +1340,7 @@ function catalogOverview(catalog: Catalog) {
 const siteInput = z
   .string()
   .min(1)
-  .describe("Site host or any URL of the site, e.g. advectus.net or https://advectus.net/");
+  .describe("Site host or any URL of the site, e.g. example.com or https://example.com/");
 
 server.registerTool(
   "build_catalog",

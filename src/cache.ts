@@ -85,7 +85,7 @@ export function siteDirName(url: string): string {
   return toDirSafe(u.host) || "site";
 }
 
-/** Папка страницы: путь и query читаемым slug плюс короткий хэш, например `case-studies_alomere-3f182e7d`. */
+/** Папка страницы: путь и query читаемым slug плюс короткий хэш, например `case-studies_acme-3f182e7d`. */
 export function pageDirName(url: string): string {
   const u = new URL(normalizeUrl(url));
   let raw = `${u.pathname}${u.search}`.replace(/^\/+/, "");
@@ -98,7 +98,7 @@ export function pageDirName(url: string): string {
   return `${slug}-${cacheKey(url)}`;
 }
 
-/** Сайт из URL или голого хоста (`advectus.net`): ключ папки, не путь на диске. */
+/** Сайт из URL или голого хоста (`example.com`): ключ папки, не путь на диске. */
 export function siteKeyFromInput(site: string): string {
   const trimmed = site.trim();
   const url = /^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
