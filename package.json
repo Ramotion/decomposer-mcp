@@ -2,7 +2,13 @@
   "name": "section-decompose",
   "private": true,
   "version": "3.0.0",
+  "description": "MCP server that splits web pages into unique visual sections and builds a catalog of section types for a whole site.",
+  "license": "MIT",
+  "author": "Ramotion Inc.",
   "type": "module",
+  "engines": {
+    "node": ">=18"
+  },
   "scripts": {
     "start": "tsx src/mcp.ts",
     "typecheck": "tsc --noEmit",

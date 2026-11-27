@@ -25,6 +25,7 @@ The model in your chat (Cursor, Claude Desktop, Claude Code, VS Code, Windsurf, 
 - [Security](#security)
 - [Troubleshooting](#troubleshooting)
 - [Development](#development)
+- [License](#license)
 
 ## What it does and what it does not
 
@@ -480,3 +481,9 @@ To try the server without a chat client, use the MCP Inspector:
 ```bash
 npx @modelcontextprotocol/inspector node_modules/.bin/tsx src/mcp.ts
 ```
+
+Changes between versions are listed in [CHANGELOG.md](CHANGELOG.md).
+
+## License
+
+MIT © Ramotion Inc. See [LICENSE](LICENSE).
